@@ -1,0 +1,164 @@
+bevplace_relocalization_node:
+  ros__parameters:
+    # BEVPlace++ 实验节点：输出 top-K + 官方 local_feat/RANSAC 候选，最终发布交给 verifier。
+    session_dir: mapping_sessions/2026-06-12_15-29-00
+    bev_database_dir: bevplace_prepared_accum2/A_all
+    descriptors_file: descriptors_bevplace.npz
+    checkpoint: CNN_weight/model_best.pth.tar
+
+    pointcloud_topic: /cloud_registered_imu
+    map_frame: map
+    odom_frame: odom
+    lidar_frame: imu_link
+
+    # FAST-LIO odom 下累计局部子图，再变回当前 LiDAR 局部坐标生成 query BEV。
+    # 参数与 A_all 离线库对齐：离线端使用约 3 秒的邻近 keyframe 子图，
+    # 不做体素降采样，也不在生成 40 m BEV 前额外裁小半径。
+    min_accumulated_frames: 3
+    max_accumulated_frames: 40
+    local_submap_duration_sec: 3.0
+    local_submap_radius_m: 40.0
+    local_submap_voxel_leaf_size: 0.0
+    relocalization_period_sec: 3.0
+    # 启动后立即尝试；失败后 odom 有足够位移/转角时立即重试，静止时也会周期重试。
+    auto_retry_until_localized: true
+    retry_translation_m: 0.10
+    retry_yaw_deg: 5.0
+    stationary_retry_period_sec: 6.0
+    # 多 yaw small_gicp 最多需要数十秒，避免验证尚未结束就发起下一次查询。
+    verifier_result_timeout_sec: 30.0
+    # 点云通常比 odom TF 快数毫秒，允许使用最新 TF，避免局部子图一直为 0 帧。
+    use_latest_tf_on_extrapolation: true
+
+    # 必须和数据库生成时保持一致；导航默认使用离线回环生成的 A_all 数据库。
+    bev_variant: A_all
+    bev_range_m: 40.0
+    bev_resolution_m: 0.4
+    ceiling_z_m: 1.8
+    ground_z_min_m: -0.45
+    ground_z_max_m: 0.10
+
+    top_k_candidates: 10
+    max_descriptor_distance: 1.0
+
+    # 对齐官方流程：FAST 角点 + REIN dense local_feat 匹配 + RANSAC.py::rigidRansac。
+    fast_threshold: 20
+    max_local_feature_matches: 512
+    min_ransac_inliers: 12
+    min_ransac_inlier_ratio: 0.20
+
+    # RANSAC 失败时仍保留全局描述子前 3 个候选，交给对应关键帧 PCD + 多 yaw small_gicp。
+    enable_descriptor_gicp_fallback: true
+    descriptor_gicp_fallback_top_k: 3
+
+    # 完整累计子图继续生成 A_all query；只对网络发送给 small_gicp 的副本提前预处理。
+    # 参数与下方 verifier 的 registration_* 完全一致，避免改变 GICP 实际输入几何。
+    verifier_source_voxel_leaf_size: 0.40
+    verifier_source_enable_range_filter: true
+    verifier_source_min_range_m: 1.0
+    verifier_source_max_range_m: 24.0
+    verifier_source_enable_z_filter: true
+    verifier_source_min_z_m: -0.8
+    verifier_source_max_z_m: 2.4
+
+    # 安全默认值：Python 节点只用于候选调试；正式 TF 由 verifier 决定。
+    publish_map_to_odom: false
+    allow_unverified_publish: false
+
+    status_topic: /fastlio_nav2/bevplace/status
+    candidates_topic: /fastlio_nav2/bevplace/candidates
+    candidate_ids_topic: /fastlio_nav2/bevplace/candidate_ids
+    source_cloud_topic: /fastlio_nav2/bevplace/source_cloud
+    verifier_status_topic: /fastlio_nav2/bevplace/verifier/status
+    local_tracking_status_topic: /fastlio_nav2/bevplace/local_tracking/status
+    require_local_tracking_accept: false
+
+bevplace_registration_verifier_node:
+  ros__parameters:
+    # C++ verifier 订阅 BEVPlace 候选和 source cloud，用 small_gicp/NDT 精配准验证。
+    session_dir: mapping_sessions/2026-06-12_15-29-00
+    global_map_pcd: red_yellow_removed_map.pcd
+
+    source_cloud_topic: /fastlio_nav2/bevplace/source_cloud
+    candidates_topic: /fastlio_nav2/bevplace/candidates
+    candidate_ids_topic: /fastlio_nav2/bevplace/candidate_ids
+    status_topic: /fastlio_nav2/bevplace/verifier/status
+    global_map_topic: /fastlio_nav2/bevplace/global_map
+    local_submap_topic: /fastlio_nav2/bevplace/verifier/local_submap
+    target_submap_topic: /fastlio_nav2/bevplace/verifier/target_submap
+    aligned_submap_topic: /fastlio_nav2/bevplace/verifier/aligned_submap
+
+    map_frame: map
+    odom_frame: odom
+    lidar_frame: imu_link
+    base_frame: base_link
+    enable_manual_initial_pose: true
+    manual_initial_pose_topic: /initialpose
+    tf_lookup_timeout_sec: 0.10
+    use_latest_tf_on_extrapolation: true
+
+    # 历史 FAST-LIO session/PCD 轴：-Z 前、-X 左、Y 上；加载 map 时转 ROS X前/Y左/Z上。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: -1.0
+    source_left_sign: -1.0
+    source_up_sign: 1.0
+
+    global_map_voxel_leaf_size: 0.30
+    target_submap_radius_m: 12.0
+    # 用候选 ID 精确加载 A_all manifest 对应的关键帧点云作为 GICP target。
+    bev_database_dir: bevplace_prepared_accum2/A_all
+    use_candidate_keyframe_target: true
+    # 全局描述子不提供朝向；以关键帧位姿为中心，每 30° 搜索一次，覆盖 360°。
+    enable_keyframe_yaw_search: true
+    keyframe_yaw_search_step_deg: 30.0
+    keyframe_yaw_search_steps: 6
+    max_candidates_to_verify: 5
+    min_source_points: 80
+    min_target_points: 120
+    source_cloud_max_age_sec: 1.0
+    # 候选 PoseArray、候选 ID 和大点云跨 topic 到达顺序不固定，按时间戳最多等待 3 秒。
+    candidate_sync_timeout_sec: 3.0
+    # source_cloud 已在 Python 发布前完成下方 registration_* 预处理，C++ 不再重复体素化。
+    source_cloud_preprocessed: true
+
+    registration_voxel_leaf_size: 0.40
+    enable_registration_range_filter: true
+    registration_min_range_m: 1.0
+    registration_max_range_m: 24.0
+    enable_registration_z_filter: true
+    registration_min_z_m: -0.8
+    registration_max_z_m: 2.4
+
+    # 可改为 ndt；默认 small_gicp。
+    registration_backend: small_gicp
+    gicp_max_iterations: 48
+    gicp_max_correspondence_distance: 2.0
+    gicp_transformation_epsilon: 0.0001
+    gicp_euclidean_fitness_epsilon: 0.0001
+    small_gicp_num_threads: 6
+    small_gicp_correspondence_randomness: 15
+    small_gicp_rotation_epsilon: 0.0001
+    ndt_resolution: 1.0
+    ndt_step_size: 0.10
+
+    fitness_score_max_range: 2.0
+    max_fitness_score: 1.0
+    overlap_distance_m: 0.65
+    min_overlap_ratio: 0.18
+    max_yaw_correction_deg: 90.0
+    max_map_odom_roll_pitch_deg: 5.0
+    max_map_odom_jump_m: 2.5
+    max_map_odom_jump_yaw_deg: 25.0
+    publish_planar_map_to_odom: true
+    constrain_registration_to_ground_vehicle: true
+    planar_map_odom_z: 0.0
+
+    # 默认先不抢现有 TEASER/GICP 的 map->odom；单独测试 BEVPlace 闭环时再打开。
+    publish_map_to_odom: false
+    # 导航组合链路中由 verifier 发布一次种子，map->odom 交给 LOCAL_TRACKING 唯一发布。
+    publish_localization_seed: false
+    localization_seed_topic: /fastlio_nav2/bevplace/local_tracking_seed
+    map_odom_publish_period_sec: 0.05
+    publish_debug_clouds: true

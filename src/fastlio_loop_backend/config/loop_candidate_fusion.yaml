@@ -1,0 +1,55 @@
+loop_candidate_fusion_node:
+  ros__parameters:
+    # 在线模式支持共享输入 topic（依靠 source 区分），也支持 SC/BTC 分 topic。
+    # 不使用的输入设为空字符串；输出 topic 与 GICP verifier 的输入对应。
+    offline_mode: false
+    session_dir: ""
+    poses_file: poses_raw.txt
+    shared_input_topic: /fastlio_loop/loop_candidate_raw
+    sc_input_topic: /fastlio_loop/sc_candidate_raw
+    btc_input_topic: /fastlio_loop/btc_candidate_raw
+    output_topic: /fastlio_loop/loop_candidate_fused
+    online_flush_delay_ms: 1500
+    # 首次处理后继续保留同 current_id 的近期历史，使较慢的 BTC 仍能与已到达的 SC 融合。
+    # 历史内重复处理只会发布新增假设，不会重复发布原 SC 或相同区域的融合候选。
+    online_history_duration_ms: 10000
+
+    # 在线 poses_raw 会持续追加：常规周期刷新，遇到未知 current/candidate ID 时加速刷新。
+    poses_refresh_interval_ms: 2000
+    poses_missing_refresh_min_interval_ms: 200
+
+    # 离线模式可读取两个独立文件，也可通过 shared_candidates_file 读取已混合的文件。
+    # shared_candidates_file 非空时优先使用它；输入兼容六列旧格式及带 source/初值的新格式。
+    shared_candidates_file: ""
+    sc_candidates_file: loop_edges_sc.txt
+    btc_candidates_file: loop_edges_btc.txt
+    output_candidates_file: loop_edges_fused.txt
+    overwrite_output: true
+    write_debug_stats: true
+    debug_stats_file: loop_candidate_fusion_debug.csv
+
+    # 候选 ID 相近或 poses_raw 中的原始位置相近，都归到同一个历史区域。
+    cluster_candidate_id_window: 15
+    cluster_candidate_position_radius_m: 3.0
+
+    # SC 每条原候选都无条件透传给现有 GICP 时序门，避免在几何验证前误删
+    # 386->316、689->53 等优秀边。
+    # 同一帧 SC/BTC 命中同一区域时，除原 SC 外再输出带 BTC 完整初值的融合假设。
+    # 同帧两个独立描述子各计一次支持，默认需要 SC+BTC 两票。
+    # 融合候选不在本节点做事件冷却，连续帧交由几何验证器完成 3 帧一致性确认。
+    cross_source_min_support: 2
+
+    # BTC 单源必须形成反向序列：current 累计里程增加，candidate 累计里程同步减小。
+    btc_reverse_min_sequence_length: 4
+    sequence_max_current_id_gap: 3
+    sequence_min_progress_m: 0.05
+    sequence_arc_mismatch_m: 1.5
+    sequence_fallback_keyframe_step_m: 0.5
+    sequence_max_initial_translation_delta_m: 0.75
+    sequence_max_initial_rotation_delta_deg: 6.0
+    max_sequence_tracks: 20
+
+    # BTC 序列确认后只输出一个事件代表，避免重复走廊连续边在图中重复加权。
+    event_cooldown_current_ids: 12
+    event_cooldown_candidate_id_window: 15
+    event_cooldown_candidate_radius_m: 3.0

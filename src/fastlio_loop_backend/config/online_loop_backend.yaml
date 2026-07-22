@@ -1,0 +1,105 @@
+online_loop_backend_node:
+  ros__parameters:
+    online_mode: true
+    loop_candidate_topic: /fastlio_loop/loop_candidate
+    session_dir: mapping_sessions
+    poses_file: poses_raw.txt
+    verified_output_file: loop_edges_verified.txt
+    rejected_output_file: loop_edges_rejected.txt
+    debug_output_file: loop_edges_debug.txt
+
+    # 在线 verifier 内部统一转成 ROS/Nav2 的 X 前、Y 左、Z 上；落盘 loop edge 仍保持 FAST-LIO 原始坐标。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    input_vertical_axis: "y"
+    input_lateral_axis_sign: -1.0
+
+    online_process_period_sec: 0.20
+    # top-K 与跨描述子融合会提高候选瞬时吞吐，扩大队列以免优先丢掉返程末段候选。
+    max_pending_candidates: 1000
+    candidate_retry_limit: 100
+    online_wait_for_full_current_submap: true
+
+    submap_half_window: 3
+    voxel_leaf_size: 0.25
+    min_source_points: 1000
+    min_target_points: 1000
+
+    max_sc_distance: 0.25
+    enable_registration_range_filter: true
+    registration_min_range_m: 1.0
+    registration_max_range_m: 35.0
+    enable_registration_z_filter: true
+    registration_min_z_m: -1.2
+    registration_max_z_m: 3.0
+    outlier_filter_type: none
+    radius_outlier_radius_m: 0.80
+    radius_outlier_min_neighbors: 3
+    statistical_outlier_mean_k: 20
+    statistical_outlier_stddev_mul: 2.0
+
+    gicp_max_iterations: 48
+    gicp_max_correspondence_distance: 1.0
+    gicp_transformation_epsilon: 0.0001
+    gicp_euclidean_fitness_epsilon: 0.0001
+    fitness_score_max_range: 1.0
+    # 后端可选 fast_gicp、fast_vgicp、small_gicp、small_vgicp。
+    # 默认保留 fast_gicp；small_gicp 用于在线 verifier A/B 测试。
+    registration_backend: small_gicp
+    fast_gicp_num_threads: 0
+    fast_gicp_correspondence_randomness: 15
+    fast_gicp_regularization_method: NORMALIZED_MIN_EIG
+    fast_vgicp_resolution: 0.50
+    fast_vgicp_neighbor_search_method: DIRECT7
+    small_gicp_num_threads: 0
+    small_gicp_correspondence_randomness: 15
+    small_gicp_rotation_epsilon: 0.0001
+    small_vgicp_resolution: 0.50
+
+    max_fitness_score: 0.25
+    overlap_distance_m: 0.30
+    min_overlap_ratio: 0.55
+    max_translation_m: 2.0
+    max_z_diff_m: 0.35
+    max_roll_pitch_deg: 5.0
+    max_yaw_correction_deg: 25.0
+
+    # BTC 只围绕完整粗位姿做小范围 yaw 搜索，并限制 GICP 修正幅度。
+    btc_yaw_perturbation_deg: 5.0
+    btc_yaw_perturbation_steps: 1
+    btc_max_initial_correction_translation_m: 2.0
+    btc_max_initial_correction_rotation_deg: 20.0
+    # BTC、反向序列 BTC 和 SC/BTC 融合候选在时序确认前统一执行绝对安全门。
+    btc_enable_raw_residual_gate: true
+    btc_max_raw_residual_translation_m: 2.0
+    btc_max_raw_residual_rotation_deg: 10.0
+
+    # 在线连续帧确认，前两帧仅进入候选历史，第三帧一致时才开始输出回环边。
+    btc_confirmation_count: 3
+    btc_confirmation_max_current_id_gap: 2
+    btc_confirmation_candidate_radius_m: 5.0
+    btc_confirmation_max_correction_translation_m: 1.0
+    btc_confirmation_max_correction_rotation_deg: 8.0
+
+    # 与离线 verifier 保持一致：SC top-K 各自维护时序，允许相邻命中跨 3 个关键帧。
+    sc_yaw_perturbation_deg: 3.0
+    sc_yaw_perturbation_steps: 1
+    sc_max_initial_correction_translation_m: 2.0
+    sc_max_initial_correction_rotation_deg: 15.0
+    sc_confirmation_count: 3
+    sc_confirmation_max_current_id_gap: 3
+    sc_confirmation_candidate_radius_m: 3.0
+    sc_confirmation_max_correction_translation_m: 1.0
+    sc_confirmation_max_correction_rotation_deg: 8.0
+
+    # 两个高质量且 raw residual 很小的相邻命中可提前确认，保留 383/386 -> 316 一类强边。
+    sc_high_confidence_confirmation_count: 2
+    sc_high_confidence_max_fitness: 0.08
+    sc_high_confidence_min_overlap: 0.75
+    sc_high_confidence_max_raw_residual_translation_m: 0.35
+    sc_high_confidence_max_raw_residual_rotation_deg: 4.0

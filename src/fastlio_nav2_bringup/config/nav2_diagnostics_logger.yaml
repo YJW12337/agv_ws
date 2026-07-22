@@ -1,0 +1,63 @@
+nav2_diagnostics_logger_node:
+  ros__parameters:
+    # launch 会把该路径覆盖为 <session>/导航log/<启动时间>/nav2_diagnostics。
+    output_dir: nav2_diagnostics
+    sample_period_sec: 0.1
+    flush_period_sec: 1.0
+
+    # 与当前 Nav2 costmap/controller 的 transform_tolerance 对齐。
+    tf_stale_threshold_sec: 0.3
+    sensor_stale_threshold_sec: 0.5
+    cmd_timeout_sec: 1.0
+    nonzero_cmd_threshold: 0.0001
+    lifecycle_poll_period_sec: 2.0
+    # 连续超过阈值才记 HEALTH 转换，避免 2~5 Hz 输入在阈值边缘制造大量 FRESH/STALE 事件。
+    health_transition_hold_sec: 0.5
+    plan_stale_threshold_sec: 2.0
+    # 同一 ROSOUT 首次保留原文，后续按周期汇总重复次数。
+    rosout_repeat_report_sec: 15.0
+    publisher_poll_period_sec: 5.0
+    # 本地跟踪 accept 会携带逐帧质量数值；完整文本仅按该周期入事件，时序表只记状态摘要。
+    localization_detail_period_sec: 5.0
+    # 内部 action 的正常重规划终态按周期计数汇总；ABORTED 仍会立即记录。
+    action_summary_period_sec: 10.0
+
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    base_footprint_frame: base_footprint
+
+    cloud_topic: /cloud_registered_imu
+    odom_topic: /fastlio_nav2/odom
+    cmd_vel_nav_topic: /cmd_vel_nav
+    cmd_vel_topic: /cmd_vel
+    goal_topic: /goal_pose
+    plan_topic: /plan
+    local_plan_topic: /local_plan
+    localization_status_topic: /fastlio_nav2/bevplace/local_tracking/status
+    bevplace_status_topic: /fastlio_nav2/bevplace/status
+    bevplace_verifier_status_topic: /fastlio_nav2/bevplace/verifier/status
+    bevplace_seed_topic: /fastlio_nav2/bevplace/local_tracking_seed
+
+    lifecycle_nodes:
+      - map_server
+      - controller_server
+      - planner_server
+      - bt_navigator
+      - behavior_server
+      - velocity_smoother
+
+    # rcl_interfaces/msg/Log 中 WARN=30；只持久化与本故障链有关的节点。
+    rosout_min_level: 30
+    rosout_dedupe_sec: 1.0
+    rosout_logger_filters:
+      - controller_server
+      - planner_server
+      - bt_navigator
+      - behavior_server
+      - local_costmap
+      - global_costmap
+      - velocity_smoother
+      - teaser_feature_relocalization_node
+      - bevplace_relocalization_node
+      - bevplace_registration_verifier_node

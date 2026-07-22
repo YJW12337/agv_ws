@@ -1,0 +1,36 @@
+# colcon 编译产物
+build/
+install/
+log/
+
+# 建图数据 (太大, 21GB+)
+mapping_sessions/
+
+# Python (虚拟环境 + 缓存)
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# 编译中间文件
+*.o
+*.a
+
+# ROS 日志
+**/ros2_*.log
+
+# 历史备份压缩包
+*.zip
+*.tar.xz
+*.tar.gz
+*.whl
+
+# FAST-LIO 文档和调试数据
+**/FAST_LIO_ROS2/doc/
+**/FAST_LIO_ROS2/PCD/
+**/FAST_LIO_ROS2/Log/

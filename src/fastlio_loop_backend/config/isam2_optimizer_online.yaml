@@ -1,0 +1,62 @@
+isam2_optimizer_online_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    auto_select_latest_session: true
+    poses_file: poses_raw.txt
+    loop_edges_file: loop_edges_verified.txt
+    output_poses_file: poses_optimized_isam2.txt
+    used_loop_edges_file: loop_edges_used_isam2.txt
+    pruned_loop_edges_file: loop_edges_pruned_isam2.txt
+    pending_loop_edges_file: loop_edges_pending_isam2.txt
+    residuals_file: loop_residuals_isam2.txt
+
+    update_period_sec: 0.50
+    run_once: false
+    # 等待一段关键帧窗口后再把 loop 加入 iSAM2，避免太早加入会被后续 dedup 替换的边。
+    loop_add_delay_keyframes: 15
+    # 建图停止或 run_once 测试时，把仍在延迟窗口内的强 loop 刷入 iSAM2。
+    flush_delayed_loops_on_idle: true
+    idle_flush_sec: 3.0
+    extra_update_steps: 1
+    force_relinearize_on_loop: true
+    write_outputs_on_pose_update: true
+
+    isam2_relinearize_threshold: 0.01
+    isam2_relinearize_skip: 1
+    isam2_enable_partial_relinearization_check: false
+    isam2_factorization: CHOLESKY
+
+    prior_xyz_sigma_m: 0.000001
+    prior_rpy_sigma_deg: 0.000001
+    odom_xyz_sigma_m: 0.08
+    odom_rpy_sigma_deg: 1.5
+    loop_xyz_sigma_m: 0.20
+    loop_rpy_sigma_deg: 3.0
+    loop_huber_k: 1.345
+
+    # 与离线优化器保持同一套强门限；iSAM2 不负责判断假回环。
+    enable_loop_quality_filter: true
+    max_loop_fitness: 0.15
+    min_loop_overlap: 0.75
+    max_loop_sc_distance: 0.20
+    max_loop_translation_m: 0.80
+    # FAST-LIO 原始坐标中 y 是竖直轴；和离线优化器使用同一套高度门限。
+    vertical_axis: "y"
+    max_loop_abs_z_m: 0.50
+    max_loop_abs_yaw_correction_deg: 15.0
+
+    enable_raw_consistency_filter: true
+    max_raw_loop_residual_translation_m: 0.08
+    max_raw_loop_residual_rotation_deg: 1.0
+
+    enable_cluster_consistency_filter: true
+    cluster_current_id_window: 12
+    cluster_candidate_id_window: 12
+    cluster_min_size: 3
+    cluster_min_distinct_current_ids: 2
+    cluster_min_distinct_candidate_ids: 2
+    max_cluster_delta_translation_m: 0.12
+    max_cluster_delta_rotation_deg: 2.0
+
+    dedup_current_id_window: 10
+    dedup_candidate_id_window: 3

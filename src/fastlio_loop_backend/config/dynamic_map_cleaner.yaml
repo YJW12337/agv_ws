@@ -1,0 +1,138 @@
+dynamic_map_cleaner_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_optimized.txt
+    output_static_pcd: cleaned_corrected_map.pcd
+    output_dynamic_pcd: removed_dynamic.pcd
+    # 彩色预览图：灰=静态，红=动态候选，黄=不确定候选，青=被细长结构保护。
+    output_colored_debug_pcd: colored_dynamic_debug.pcd
+    # 去掉红色 dynamic 和黄色 uncertain 候选点的预览地图；只过滤 object layer，地面保留。
+    output_red_yellow_removed_pcd: red_yellow_removed_map.pcd
+    output_debug_csv: dynamic_voxels.csv
+    # voxel 概率地图：PCD 看颜色，CSV 看 hit/free/occupancy/stability 细节。
+    output_probability_pcd: voxel_probability_map.pcd
+    output_probability_csv: voxel_probability_map.csv
+    binary_output: true
+    clean_on_start: true
+
+    # 先在关键帧局部坐标系过滤无效近点和极远点，再变换到地图系。
+    enable_local_range_filter: true
+    min_point_range_m: 0.5
+    max_point_range_m: 80.0
+
+    # 可选地图系裁剪，默认关闭，避免误删边界结构。
+    enable_world_bounds_filter: false
+    world_min_x_m: -1000.0
+    world_max_x_m: 1000.0
+    world_min_y_m: -1000.0
+    world_max_y_m: 1000.0
+    world_min_z_m: -1000.0
+    world_max_z_m: 1000.0
+
+    # 当前 RSAIRY/FAST-LIO 地图中 y 轴竖直向上。
+    source_up_axis: "y"
+    up_sign: 1.0
+    floor_is_low: true
+    floor_global_quantile: 0.03
+    floor_sample_stride: 5
+    enable_ransac_floor_plane: true
+    floor_ransac_iterations: 300
+    floor_ransac_distance_m: 0.06
+    floor_ransac_max_tilt_deg: 8.0
+    floor_ransac_min_inliers: 1000
+    floor_ransac_min_inlier_ratio: 0.02
+    # RANSAC 会优先选择低侧水平平面；超过低分位参考太多的平面视为疑似天花板。
+    floor_ransac_height_gate_m: 0.50
+    local_ground_resolution: 0.25
+    local_ground_quantile: 0.15
+    local_ground_min_points: 4
+    local_ground_search_radius: 2
+    ground_seed_min_height: -0.30
+    ground_seed_max_height: 0.35
+
+    # 动态判断只作用于离地物体层，地面点默认保留。
+    voxel_size_xy: 0.10
+    voxel_size_z: 0.10
+    object_min_height: 0.05
+    object_max_height: 2.50
+    min_points_per_voxel: 3
+
+    # 更强清理预览：允许出现更多帧的临时障碍被 free-space 证据清掉。
+    min_dynamic_score: 2
+    max_dynamic_hit_frames: 4
+    max_dynamic_observation_span: 12
+    max_dynamic_consecutive_hits: 5
+    # 默认只做动态候选诊断，不直接删点；确认 removed_dynamic 可信后再改为 true。
+    enable_dynamic_point_removal: false
+    # 没有 ray tracing/free-space 证据时，short_lived 只标记为 uncertain，不直接删除。
+    require_visibility_evidence_for_removal: true
+    min_free_observations_for_removal: 5
+    min_static_score_to_keep: 4
+    min_static_hit_frames: 5
+    min_static_observation_span: 14
+    min_static_points_per_voxel: 16
+
+    # 概率图只用于诊断和后续策略输入，不直接控制删点。
+    occupancy_prior_hits: 1.0
+    occupancy_prior_free: 1.0
+    probability_stability_reference_frames: 8
+    probability_map_min_observations: 1
+
+    # 新版 range image 可见性模型：把 object voxel 投影回附近关键帧，统计 observed/free/occluded/unknown。
+    enable_range_image_visibility: true
+    use_range_image_for_classification: true
+    range_image_azimuth_bins: 720
+    range_image_elevation_bins: 128
+    range_image_azimuth_min_deg: -180.0
+    range_image_azimuth_max_deg: 180.0
+    range_image_elevation_min_deg: -90.0
+    range_image_elevation_max_deg: 90.0
+    range_image_min_range_m: 0.5
+    range_image_max_range_m: 60.0
+    range_image_free_margin_m: 0.25
+    range_image_surface_thickness_m: 0.20
+    range_image_occluded_margin_m: 0.25
+    range_image_neighbor_radius: 1
+    range_image_min_valid_neighbors: 1
+    range_image_visibility_min_distance_m: 0.5
+    range_image_visibility_max_distance_m: 15.0
+    range_image_min_visible_observations_for_removal: 2
+    range_image_dynamic_free_ratio: 0.45
+    range_image_dynamic_max_observed_ratio: 0.40
+    range_image_static_observed_ratio: 0.70
+    range_image_occlusion_keep_ratio: 0.70
+
+    # 双向 hit/free 比较：A_hit && B_free 标为临时障碍证据，A_hit && B_hit 标为固定障碍证据。
+    # 互删只在共同可见区域生效；B_occluded/B_unknown 只做保护或诊断，不作为删除证据。
+    enable_pairwise_visibility: true
+    use_pairwise_for_classification: true
+    pairwise_min_visible_observations_for_removal: 2
+    pairwise_dynamic_free_ratio: 0.45
+    pairwise_dynamic_max_observed_ratio: 0.40
+    pairwise_static_observed_ratio: 0.70
+    pairwise_occlusion_keep_ratio: 0.70
+
+    # 时序“再看一眼”：只统计最后一次 hit 之后的 free-space 证据。
+    # TEMP 被后续射线/共同可见 free 穿过即可删除；STATIC 也可被推翻，但需要更多 later_free。
+    enable_temporal_obstacle_recheck: true
+    use_temporal_recheck_for_classification: true
+    temporal_temp_max_hit_frames: 4
+    temporal_temp_max_observation_span: 12
+    temporal_static_confirm_hit_frames: 8
+    temporal_static_confirm_observation_span: 20
+    temporal_temp_delete_min_later_free: 1
+    temporal_static_candidate_delete_min_later_free: 2
+    temporal_static_delete_min_later_free: 5
+    temporal_delete_min_later_free_ratio: 0.55
+
+    # 保护横梁、栏杆等细长结构，避免按短时稀疏点误删。
+    preserve_thin_static: true
+    preserve_long_component_length: 0.30
+    preserve_thin_max_vertical_extent: 0.30
+
+    # 对已有 object voxel 候选做 free-space 投票；射线终点前保留余量，避免把墙面终点误判为空闲。
+    enable_ray_tracing_visibility: true
+    ray_tracing_max_range_m: 80.0
+    ray_tracing_free_vote_margin_m: 1.0
+    ray_tracing_point_stride: 10
+    ray_tracing_max_steps_per_ray: 2000

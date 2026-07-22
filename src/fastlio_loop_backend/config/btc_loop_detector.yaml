@@ -1,0 +1,77 @@
+btc_loop_detector_node:
+  ros__parameters:
+    keyframe_topic: /fastlio_loop/keyframe
+    loop_candidate_topic: /fastlio_loop/loop_candidate
+
+    # 离线复测历史 session 时设为 true，并通过命令行传入 session_dir。
+    offline_mode: false
+    session_dir: ""
+    poses_file: poses_raw.txt
+
+    publish_loop_candidates: true
+    write_loop_edges: true
+    loop_edges_file: loop_edges_btc.txt
+    overwrite_loop_edges: false
+    candidate_source: btc
+    top_k_candidates: 5
+    # 描述子使用中心帧前后各 2 帧的位姿补偿局部子图；0 表示旧单帧模式。
+    descriptor_submap_half_window: 2
+    # 在线输入结束或暂停时，空闲 3 秒自动处理尚未拥有完整未来窗口的尾帧。
+    descriptor_submap_flush_timeout_sec: 3.0
+    min_btc_descriptors: 4
+    min_loop_score: 0.0
+    publish_initial_guess: true
+    write_debug_stats: true
+    debug_stats_file: btc_debug_stats.csv
+    overwrite_debug_stats: false
+
+    # BTC 输入使用 FAST-LIO/keyframe 原始 body 点云；输出粗位姿也保持原始坐标系，
+    # 后续由几何验证器统一转入内部 z-up 坐标做配准。
+    # 当前点云为 Z 车身纵向、X 横向、Y 竖直向上；BTC 内部统一成 X前、Y左、Z上。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+
+    enable_range_filter: false
+    min_range_m: 1.0
+    max_range_m: 35.0
+    enable_z_filter: false
+    min_z_m: -5.0
+    max_z_m: 5.0
+    voxel_leaf_size: 0.05
+
+    # BTC descriptor / place recognition 参数，默认基本沿用 Positioning_Module 原始实现。
+    cloud_ds_size: 0.25
+    useful_corner_num: 30
+    plane_merge_normal_thre: 0.1
+    plane_merge_dis_thre: 0.3
+    plane_detection_thre: 0.01
+    btc_voxel_size: 0.5 #1.0
+    voxel_init_num: 10
+    # 最多使用三个大平面，并用无向法向夹角保证投影方向多样性。
+    proj_plane_num: 3
+    proj_plane_min_normal_angle_deg: 30.0
+    proj_image_resolution: 0.2 #0.5
+    proj_image_high_inc: 0.5
+    proj_dis_min: 0.0
+    proj_dis_max: 5.0
+    summary_min_thre: 5.0
+    line_filter_enable: 0
+
+    descriptor_near_num: 10.0
+    descriptor_min_len: 1.0
+    descriptor_max_len: 10.0
+    # 收紧空间去重半径，保留室内门框、拐角附近的投影角点。
+    non_max_suppression_radius: 0.8
+    std_side_resolution: 0.2
+
+    skip_near_num: 60
+    candidate_num: 50
+    rough_dis_threshold: 0.05
+    similarity_threshold: 0.5
+    btc_icp_threshold: 0.06
+    normal_threshold: 0.1
+    dis_threshold: 0.3

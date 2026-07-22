@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>fastlio_loop_backend</name>
+  <version>0.1.0</version>
+  <description>Loop backend utilities for FAST-LIO2 keyframe capture and later loop optimization.</description>
+  <maintainer email="dev@example.com">lwm</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+
+  <depend>geometry_msgs</depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>livox_ros_driver2</depend>
+  <depend>pcl_conversions</depend>
+  <depend>pcl_ros</depend>
+  <depend>fast_gicp</depend>
+  <depend>small_gicp</depend>
+  <depend>gtsam</depend>
+  <depend>positioning_module</depend>
+
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

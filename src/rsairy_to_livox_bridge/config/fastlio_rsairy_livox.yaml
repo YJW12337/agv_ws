@@ -1,0 +1,54 @@
+/**:
+  ros__parameters:
+    feature_extract_enable: false
+    # 建图均衡参数：保留实时性，同时给关键帧/回环后端足够几何点。
+    point_filter_num: 3
+    max_iteration: 3
+    filter_size_surf: 0.5
+    filter_size_map: 0.5
+    cube_side_length: 300.0
+    runtime_pos_log_enable: false
+    map_file_path: "rsairy_map.pcd"
+
+    common:
+      lid_topic: "/livox/lidar"
+      imu_topic: "/livox/imu"
+      time_sync_en: false
+      time_offset_lidar_to_imu: 0.0
+
+    preprocess:
+      # Use FAST-LIO's Livox CustomMsg path.
+      lidar_type: 1
+      # RSAIRY may publish up to 96 rings. FAST-LIO's Livox handler supports this array size.
+      scan_line: 96
+      blind: 1.0
+
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      det_range: 60.0
+      extrinsic_est_en: false
+      # FAST-LIO defines this as LiDAR pose in IMU body frame.
+      # This is the RSAIRY DIFOP factory quaternion inverse candidate used as LiDAR -> IMU.
+      extrinsic_T: [0.004343, 0.004163, -0.004386]
+      extrinsic_R: [-0.021020985, -0.999637469,  0.016824040,
+                    -0.999778732,  0.021031094,  0.000424149,
+                    -0.000777823, -0.016811401, -0.999858376]
+
+    publish:
+      path_en: true
+      map_en: false
+      effect_map_en: true
+      scan_publish_en: true
+      scan_worldframe_pub_en: true
+      dense_publish_en: false
+      scan_bodyframe_pub_en: true
+      # 建图保存关键帧依赖 /cloud_registered_body；这里必须发布去畸变后的较密 body cloud。
+      dense_bodyframe_pub_en: true
+
+    pcd_save:
+      pcd_save_en: false
+      interval: -1

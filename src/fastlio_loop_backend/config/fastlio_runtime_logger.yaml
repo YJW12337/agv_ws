@@ -1,0 +1,25 @@
+fastlio_runtime_logger_node:
+  ros__parameters:
+    # livox_custom: 订阅 livox_ros_driver2/msg/CustomMsg；pointcloud2: 订阅 sensor_msgs/msg/PointCloud2。
+    raw_lidar_msg_type: livox_custom
+    raw_lidar_topic: /livox/lidar
+    imu_topic: /livox/imu
+    odom_topic: /Odometry
+    effective_cloud_topic: /cloud_effected
+    pointcloud2_timestamp_field: timestamp
+    pointcloud2_timestamp_mode: auto
+    pointcloud2_default_scan_duration_sec: 0.1
+
+    output_root_dir: mapping_sessions
+    # 与 keyframe_saver_node 使用同一个 session_name/output_dir，日志会落到该地图目录的 log/ 下。
+    session_name: ""
+    output_dir: ""
+    log_file_name: fastlio_runtime_log.csv
+
+    max_match_time_diff_sec: 0.5
+    imu_diff_warn_sec: 0.05
+    process_time_warn_ms: 200.0
+    min_imu_count_for_scan: 1
+    min_raw_points: 15000
+    min_effective_points: 80
+    buffer_keep_sec: 15.0

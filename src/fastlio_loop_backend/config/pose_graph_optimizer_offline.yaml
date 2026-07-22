@@ -1,0 +1,54 @@
+pose_graph_optimizer_offline_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_raw.txt
+    loop_edges_file: loop_edges_verified.txt
+    output_poses_file: poses_optimized.txt
+    used_loop_edges_file: loop_edges_used.txt
+    pruned_loop_edges_file: loop_edges_pruned.txt
+    residuals_file: loop_residuals.txt
+
+    prior_xyz_sigma_m: 0.000001
+    prior_rpy_sigma_deg: 0.000001
+    odom_xyz_sigma_m: 0.08
+    odom_rpy_sigma_deg: 1.5
+    loop_xyz_sigma_m: 0.20
+    loop_rpy_sigma_deg: 3.0
+    loop_huber_k: 1.345
+
+    # 默认采用 relaxed_admission 门槛：让少量可靠 verified loop 能进入 GTSAM，同时保留后续安全过滤。
+    enable_loop_quality_filter: true
+    max_loop_fitness: 0.20
+    min_loop_overlap: 0.50
+    max_loop_sc_distance: 0.25
+    max_loop_translation_m: 2.00
+    # FAST-LIO 原始坐标中 y 是竖直轴；max_loop_abs_z_m 实际按该轴检查高度差。
+    vertical_axis: "y"
+    max_loop_abs_z_m: 0.80
+    max_loop_abs_yaw_correction_deg: 25.0
+
+    # raw consistency 仍作为重复走廊的硬安全门，但允许回环修正中等程度的累计漂移。
+    # 当前 session 的真/假边在平移残差上存在明显断层：可靠边 <0.15m，假走廊边从约7m起。
+    enable_raw_consistency_filter: true
+    max_raw_loop_residual_translation_m: 2.0
+    max_raw_loop_residual_rotation_deg: 10.0
+
+    # 仍要求附近 loop 互相支持，但比最保守配置放宽变换一致性。
+    enable_cluster_consistency_filter: true
+    cluster_current_id_window: 12
+    cluster_candidate_id_window: 15
+    cluster_min_size: 3
+    cluster_min_distinct_current_ids: 3
+    cluster_min_distinct_candidate_ids: 2
+    max_cluster_delta_translation_m: 0.50
+    max_cluster_delta_rotation_deg: 6.0
+
+    # 保留邻近重复 loop 去重，避免密集相邻回环过度加权。
+    dedup_current_id_window: 12
+    dedup_candidate_id_window: 15
+
+    enable_residual_pruning: true
+    max_residual_prune_passes: 2
+    max_loop_residual_translation_m: 0.80
+    max_loop_residual_rotation_deg: 12.0
+    optimizer_max_iterations: 100

@@ -1,0 +1,67 @@
+scan_context_node:
+  ros__parameters:
+    keyframe_topic: /fastlio_loop/keyframe
+    loop_candidate_topic: /fastlio_loop/loop_candidate
+
+    # 离线复测历史 session 时设为 true，并通过命令行传入 session_dir。
+    offline_mode: false
+    session_dir: ""
+    poses_file: poses_raw.txt
+
+    num_rings: 20
+    num_sectors: 60
+    min_radius_m: 1.0
+    max_radius_m: 20.0
+    height_offset_m: 0.0
+
+    # 输入 FAST-LIO/body 点云的轴约定：RSAIRY 当前按实测和离线地图处理为 Z 前、X 左、Y 上。
+    # 节点内部统一成 ROS/Nav2 的 X 前、Y 左、Z 上。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    input_vertical_axis: "y"
+    input_lateral_axis_sign: -1.0
+
+    # 使用 FAST-LIO 位姿去除 roll/pitch 后再投影 Scan Context。
+    level_cloud: true
+    # 高度处理只作用于 SC 描述子，不改写 GICP 点云。固定上限只防极端离群点；
+    # 真正的天花板抑制通过高度直方图识别“高处窄而密集的主峰”，避免伤到挑高/室外结构。
+    descriptor_min_z_m: -1.0
+    descriptor_max_z_m: 10.0
+    suppress_dominant_ceiling: true
+    ceiling_min_z_m: 1.8
+    ceiling_histogram_bin_m: 0.10
+    ceiling_dominant_ratio: 0.50
+    ceiling_min_points: 500
+    ceiling_removal_half_width_m: 0.15
+
+    exclude_recent_num: 30
+    distance_threshold: 0.20
+    # 从 RingKey KNN 中重排后最多输出 3 个不同历史区域，交给几何验证器继续筛选。
+    top_k_candidates: 3
+    num_candidates_from_tree: 20
+    # 过稀疏的 descriptor 很容易产生 sc_distance=0 的假相似，不进入候选数据库。
+    min_descriptor_nonzero_bins: 50
+    # SC 距离至少需要若干有效扇区共同支持，避免只靠一两个扇区匹配。
+    min_match_valid_sectors: 12
+    # 相邻历史关键帧属于同一候选区域，只保留 SC 距离最小的一帧。
+    candidate_min_id_separation: 15
+    candidate_min_spatial_separation_m: 2.0
+    # best 与第二个不同历史区域过于接近时标记为重复走廊歧义。默认仍把 top-K 交给
+    # 时序 GICP 竞争，避免误杀 rank-2 中的真实回环；若只追求极低误报可改为 true。
+    uniqueness_min_distance_gap: 0.02
+    uniqueness_max_distance_ratio: 0.90
+    reject_ambiguous_candidates: false
+    save_descriptors: true
+    descriptor_dir_name: sc_descriptors
+    write_loop_edges: true
+    loop_edges_file: loop_edges.txt
+    overwrite_loop_edges: false
+    # 单独落盘候选排序、有效扇区、唯一性 margin/ratio 和拒绝原因，不改变 loop_edges 六列格式。
+    write_debug_stats: true
+    debug_stats_file: sc_debug_stats.csv
+    publish_loop_candidates: true

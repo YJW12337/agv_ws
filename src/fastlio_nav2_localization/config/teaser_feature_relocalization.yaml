@@ -1,0 +1,196 @@
+teaser_feature_relocalization_node:
+  ros__parameters:
+    # 历史建图 session。需要包含 poses_optimized.txt、keyframes 和 red_yellow_removed_map.pcd。
+    session_dir: mapping_sessions/2026-06-12_15-29-00
+    poses_file: poses_optimized.txt
+    global_map_pcd: red_yellow_removed_map.pcd
+
+    pointcloud_topic: /cloud_registered_imu
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    lidar_frame: imu_link
+    tf_lookup_timeout_sec: 0.10
+    use_latest_tf_on_extrapolation: true
+
+    # FAST-LIO2 已经连续输出 odom->lidar/base；这里累计 2~4 秒形成当前局部云。
+    # LOCAL_TRACKING 成功后默认信任 odom 连续性，只按 relocalization_period_sec 用最新 odom prior 再做一次局部校正。
+    min_accumulated_frames: 3
+    max_accumulated_frames: 20
+    local_submap_duration_sec: 3.0
+    local_submap_radius_m: 18.0
+    local_submap_voxel_leaf_size: 0.25
+    # 定位侧入口均衡点云：保留更多近中距离结构，再用 voxel/max_points 控制上限。
+    input_cloud_point_filter_num: 1
+    input_cloud_voxel_leaf_size: 0.12
+    input_cloud_max_points: 18000
+    enable_input_cloud_range_filter: true
+    input_cloud_min_range_m: 1.0
+    input_cloud_max_range_m: 50.0
+    enable_input_cloud_z_filter: true
+    input_cloud_min_z_m: -3.5
+    input_cloud_max_z_m: 5.0
+    relocalization_period_sec: 4.0
+    map_odom_publish_period_sec: 0.05
+
+    # 状态机：
+    # - INITIAL_GLOBAL / GLOBAL_RECOVERY 使用全局 SC top-K + TEASER + GICP。
+    # - LOCAL_TRACKING 使用 last_map_t_odom * current_odom_t_lidar 作为 prior，
+    #   直接在 poses_optimized.txt 中取最近 keyframe，再对这些 keyframe 附近 submap 跑 GICP。
+    enable_local_tracking: true
+    # 关闭后启动不跑 INITIAL_GLOBAL 全局搜索，只等待 RViz/Nav2 手动初值或预设初值。
+    enable_initial_global_search: false
+    local_tracking_search_radius_m: 12.0
+    local_tracking_max_yaw_diff_deg: 90.0
+    local_tracking_max_candidates: 8
+    local_tracking_failure_threshold: 3
+    # 手动初值是用户明确给出的 prior，比自动跟踪更有耐心；
+    # 若 enable_global_recovery_after_local_tracking_lost=false，失败到阈值后也不进自动模式，只等待新的 odom prior。
+    manual_local_tracking_failure_threshold: 12
+    enable_global_recovery_after_local_tracking_lost: false
+
+    # RViz/Nav2 初值接口。/initialpose 可随时覆盖当前结果并进入手动初值局部跟踪。
+    # 手动初值语义按 Nav2 习惯：map 坐标系下的 base_link 位姿。
+    # 手动初值局部跟踪失败后默认不切回自动全局；需要重新全局恢复时显式打开上面的开关。
+    # 预设初值同样表示 map 下 base_link 的 x/y/z/yaw，用于没有人工 RViz 点击时先给一个种子。
+    enable_manual_initial_pose: true
+    manual_initial_pose_topic: /initialpose
+    # 可由 BEVPlace verifier 注入已通过 small_gicp 的 map 下 base_link 初始位姿。
+    external_initial_pose_topic: ""
+    # BEVPlace 一次性种子应使用持久 QoS；普通外部初值发布者保持 false 以兼容 Volatile QoS。
+    external_initial_pose_transient_local: false
+    enable_preset_initial_pose: false
+    preset_initial_pose_frame: map
+    preset_initial_pose_x_m: 0.0
+    preset_initial_pose_y_m: 0.0
+    preset_initial_pose_z_m: 0.0
+    preset_initial_pose_yaw_deg: 0.0
+
+    # 历史 FAST-LIO session/PCD 轴：-Z 前、-X 左、Y 上；加载边界统一转 ROS X前/Y左/Z上。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: -1.0
+    source_left_sign: -1.0
+    source_up_sign: 1.0
+    source_already_ros_frame: true
+    level_cloud: true
+
+    # Scan Context 只做召回，不直接决定发布；高度带过滤用于抑制天花板 max-height 主导。
+    num_rings: 20
+    num_sectors: 90
+    min_radius_m: 1.0
+    max_radius_m: 9.0
+    # Positioning_Module 原版 SC 会把该高度加到点云 z 上；这里保持 0 以延续当前高度带语义。
+    scan_context_lidar_height_m: 0.0
+    scan_context_search_ratio: 0.1
+    enable_descriptor_z_filter: true
+    descriptor_min_z_m: -0.2
+    descriptor_max_z_m: 1.6
+    min_descriptor_nonzero_bins: 80
+    min_match_valid_sectors: 10
+    max_sc_distance: 0.55
+    top_k_candidates: 20
+
+    # SC 数据库按历史 keyframe PCD 逐帧构建；候选 target submap 从 cleaned map 按候选 keyframe pose 半径裁剪。
+    # 局部跟踪同样用该半径裁 target，默认与 source 局部云半径一致，保证 overlap 认证公平。
+    global_map_voxel_leaf_size: 0.25
+    target_submap_pose_radius_m: 18.0
+
+    # 特征粗配准预处理：特征只看中低高度结构，避免地面/天花板/远处稀疏点拖垮匹配。
+    enable_feature_range_filter: true
+    feature_min_range_m: 1.0
+    feature_max_range_m: 18.0
+    enable_feature_z_filter: true
+    feature_min_z_m: -0.4
+    feature_max_z_m: 1.8
+    feature_voxel_leaf_size: 0.40
+    max_feature_points: 4500
+    min_feature_points: 80
+    fpfh_normal_radius_m: 0.7
+    fpfh_radius_m: 1.2
+
+    # TEASER++ 粗位姿。max_clique 用启发式和短时间限制，避免 top-K 候选时单次过慢。
+    teaser_noise_bound_m: 0.45
+    teaser_rotation_max_iterations: 100
+    teaser_rotation_gnc_factor: 1.4
+    teaser_rotation_cost_threshold: 0.000001
+    teaser_max_clique_time_limit_sec: 0.25
+    # PCL FPFH 最近邻对应启用双向一致性检查；TEASER++ 只负责鲁棒粗位姿求解。
+    teaser_use_crosscheck: true
+    min_teaser_correspondences: 20
+
+    # GICP 精修预处理。偏精定位：保留更细点云，收窄高度和对应搜索，减少错误结构牵引。
+    registration_voxel_leaf_size: 0.25
+    enable_registration_range_filter: true
+    registration_min_range_m: 1.0
+    registration_max_range_m: 26.0
+    enable_registration_z_filter: true
+    registration_min_z_m: -0.6
+    registration_max_z_m: 2.0
+    gicp_max_iterations: 64
+    gicp_max_correspondence_distance: 1.25
+    gicp_transformation_epsilon: 0.00005
+    gicp_euclidean_fitness_epsilon: 0.00005
+    small_gicp_num_threads: 6
+    small_gicp_correspondence_randomness: 20
+    small_gicp_rotation_epsilon: 0.00005
+    # 全局重定位仍允许由综合质量门槛认证；稳态局部跟踪必须明确收敛，避免未收敛结果改写 map->odom。
+    require_gicp_convergence: false
+    local_tracking_require_gicp_convergence: true
+
+    # 匹配质量门槛。当前使用偏严格值：宁可拒绝可疑结果，也不轻易发布漂移位姿。
+    fitness_score_max_range: 2.0
+    max_fitness_score: 0.30
+    # GICP 后的基础误差门槛：mean/rmse/p90 都是 source->target 最近邻误差，单位 m。
+    max_mean_error_m: 0.35
+    max_rmse_m: 0.50
+    max_p90_error_m: 0.80
+    # LOCAL_TRACKING 用 source->target overlap 过门槛；GLOBAL 用双向 overlap 较小值过门槛。
+    overlap_distance_m: 0.50
+    min_overlap_ratio: 0.40
+    min_inlier_ratio: 0.60
+    # 候选唯一性：多个候选都通过 GICP 时，top1 分数必须明显好于 top2 才允许发布。
+    enable_candidate_uniqueness_check: true
+    min_candidate_score_margin: 5.0
+    max_candidate_translation_m: 12.0
+    max_z_diff_m: 1.5
+    max_roll_pitch_deg: 12.0
+    max_map_odom_roll_pitch_deg: 5.0
+    max_yaw_correction_deg: 90.0
+    # 稳态局部跟踪只允许小幅修正；较大误差应拒绝并继续依靠 odom，而不是瞬间挪动导航坐标系。
+    max_map_odom_jump_m: 0.10
+    max_map_odom_jump_yaw_deg: 2.0
+    # 仅人工/BEVPlace 初值后的第一次 GICP 可使用恢复门槛，普通跟踪失败不会自动放宽。
+    recovery_max_map_odom_jump_m: 1.5
+    recovery_max_map_odom_jump_yaw_deg: 20.0
+    # GICP 更新目标值，独立 TF 定时器按速度上限渐进逼近，避免局部路径和角速度跳变。
+    enable_map_odom_smoothing: true
+    map_odom_max_translation_rate_mps: 0.05
+    map_odom_max_yaw_rate_degps: 2.0
+    publish_planar_map_to_odom: true
+    constrain_registration_to_ground_vehicle: true
+    planar_map_odom_z: 0.0
+    # 可通行区域检查默认关闭。确认 Nav2 栅格图和点云地图严格同坐标后，再打开该检查。
+    enable_passable_area_check: false
+    passable_map_yaml: elevation_nav2_static_map.yaml
+    passable_robot_radius_m: 0.35
+    passable_sample_step_m: 0.15
+    passable_min_free_ratio: 0.90
+    passable_allow_unknown: false
+
+    # 初始定位/全局恢复需要连续多帧 map->odom 结果接近后才发布，避免单帧偶然匹配。
+    require_initial_confirmation: true
+    initial_confirmation_count: 3
+    initial_vote_window_size: 6
+    initial_confirmation_max_translation_m: 0.6
+    initial_confirmation_max_yaw_deg: 6.0
+
+    publish_debug_clouds: true
+    local_submap_topic: /fastlio_nav2/teaser/local_submap
+    target_submap_topic: /fastlio_nav2/teaser/target_submap
+    aligned_submap_topic: /fastlio_nav2/teaser/aligned_submap
+    status_topic: /fastlio_nav2/teaser/status
+    # 控制台只输出定位主状态；完整候选和质量细节仍发布到 status_topic。
+    compact_console_status: true
+    console_status_min_period_sec: 2.0

@@ -1,0 +1,154 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="rsairy_nav2_robot">
+  <!--
+    小车整体外形使用长方体近似，base_link 默认在底盘/车体中心，离地约 0.19m。
+    车头方向为 +X，左侧为 +Y，上方为 +Z。IMU/LiDAR 的 xyz 安装量也以 base_link 为参考。
+    这里不额外发布 base_footprint -> base_link，避免后续 odom -> base_link 出现同一 child 多父节点。
+  -->
+  <xacro:arg name="prefix" default=""/>
+  <xacro:arg name="vehicle_length" default="0.74"/>
+  <xacro:arg name="vehicle_width" default="0.40"/>
+  <xacro:arg name="vehicle_height" default="0.48"/>
+  <xacro:arg name="base_link_height_above_ground" default="0.19"/>
+  <xacro:arg name="sensor_x" default="0.37"/>
+  <xacro:arg name="sensor_y" default="0.0"/>
+  <xacro:arg name="sensor_z" default="0.29"/>
+
+  <!-- 刚才实测 FAST-LIO body 姿态，作为内置 IMU 相对水平底盘的默认轻微安装偏角。 -->
+  <xacro:arg name="imu_roll" default="-0.0058817596"/>
+  <xacro:arg name="imu_pitch" default="-0.0053232542"/>
+  <xacro:arg name="imu_yaw" default="-0.0055501470"/>
+
+  <!--
+    Nav2/RViz 使用的 lidar_link 默认与 imu_link 同姿态。
+    FAST-LIO 的原始 LiDAR-in-IMU 外参已在前端内部使用，这里不再二次旋转点云显示坐标。
+  -->
+  <xacro:arg name="lidar_roll" default="0.0"/>
+  <xacro:arg name="lidar_pitch" default="0.0"/>
+  <xacro:arg name="lidar_yaw" default="0.0"/>
+
+  <xacro:property name="vehicle_length" value="$(arg vehicle_length)"/>
+  <xacro:property name="vehicle_width" value="$(arg vehicle_width)"/>
+  <xacro:property name="vehicle_height" value="$(arg vehicle_height)"/>
+  <xacro:property name="base_link_height_above_ground" value="$(arg base_link_height_above_ground)"/>
+  <!--
+    Nav2/RViz 的 2D 地图在 z=0 平面显示。FAST-LIO 解算出的 base_link z
+    可能略低于地图平面，这里只把可视车体抬高，避免在 RViz 中被地图和点云盖住。
+  -->
+  <xacro:property name="body_visual_z" value="${base_link_height_above_ground + 0.28}"/>
+  <xacro:property name="sensor_x" value="$(arg sensor_x)"/>
+  <xacro:property name="sensor_y" value="$(arg sensor_y)"/>
+  <xacro:property name="sensor_z" value="$(arg sensor_z)"/>
+
+  <material name="body_gray">
+    <color rgba="0.45 0.52 0.58 1.0"/>
+  </material>
+  <material name="front_blue">
+    <color rgba="0.00 0.44 1.00 1.0"/>
+  </material>
+  <material name="lidar_black">
+    <color rgba="0.03 0.03 0.035 1.0"/>
+  </material>
+  <material name="imu_orange">
+    <color rgba="1.0 0.55 0.12 1.0"/>
+  </material>
+  <material name="top_yellow">
+    <color rgba="1.0 0.85 0.05 1.0"/>
+  </material>
+
+  <link name="$(arg prefix)base_link">
+    <visual>
+      <origin xyz="0 0 ${body_visual_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${vehicle_length} ${vehicle_width} ${vehicle_height}"/>
+      </geometry>
+      <material name="body_gray"/>
+    </visual>
+    <visual>
+      <!-- 车头标记，方便 RViz 中确认 +X 方向。 -->
+      <origin xyz="${vehicle_length / 2.0 + 0.006} 0 ${body_visual_z + vehicle_height * 0.10}" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.012 ${vehicle_width * 0.72} ${vehicle_height * 0.26}"/>
+      </geometry>
+      <material name="front_blue"/>
+    </visual>
+    <visual>
+      <!-- 顶部亮色标记用于在点云叠加时快速看见车体。 -->
+      <origin xyz="0 0 ${body_visual_z + vehicle_height * 0.5 + 0.018}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${vehicle_length * 0.42} ${vehicle_width * 0.72} 0.036"/>
+      </geometry>
+      <material name="top_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 ${body_visual_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${vehicle_length} ${vehicle_width} ${vehicle_height}"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="$(arg prefix)base_link_to_imu_link" type="fixed">
+    <parent link="$(arg prefix)base_link"/>
+    <child link="$(arg prefix)imu_link"/>
+    <origin
+      xyz="${sensor_x} ${sensor_y} ${sensor_z}"
+      rpy="$(arg imu_roll) $(arg imu_pitch) $(arg imu_yaw)"/>
+  </joint>
+
+  <link name="$(arg prefix)imu_link">
+    <visual>
+      <!-- IMU 内置在雷达内，这里只放一个很小的可视化标记。 -->
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.045 0.035 0.018"/>
+      </geometry>
+      <material name="imu_orange"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.045 0.035 0.018"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.05"/>
+      <inertia ixx="0.00001" ixy="0.0" ixz="0.0" iyy="0.00001" iyz="0.0" izz="0.00001"/>
+    </inertial>
+  </link>
+
+  <joint name="$(arg prefix)imu_link_to_lidar_link" type="fixed">
+    <parent link="$(arg prefix)imu_link"/>
+    <child link="$(arg prefix)lidar_link"/>
+    <origin xyz="0 0 0" rpy="$(arg lidar_roll) $(arg lidar_pitch) $(arg lidar_yaw)"/>
+  </joint>
+
+  <link name="$(arg prefix)lidar_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963268 0 0"/>
+      <geometry>
+        <cylinder radius="0.055" length="0.085"/>
+      </geometry>
+      <material name="lidar_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.055 0 0" rpy="0 1.5707963268 0"/>
+      <geometry>
+        <box size="0.040 0.080 0.032"/>
+      </geometry>
+      <material name="lidar_black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5707963268 0 0"/>
+      <geometry>
+        <cylinder radius="0.055" length="0.085"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.65"/>
+      <inertia ixx="0.0006" ixy="0.0" ixz="0.0" iyy="0.0006" iyz="0.0" izz="0.0008"/>
+    </inertial>
+  </link>
+</robot>

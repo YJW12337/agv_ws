@@ -1,0 +1,38 @@
+/**:
+  ros__parameters:
+    # 坐标轴诊断：假设 FAST-LIO/body 原始 -Z 是车头方向。
+    # -Z 前时左轴同步取 -X，保持 ROS/Nav2 的 X 前、Y 左、Z 上为右手系。
+    fastlio_odom_topic: /Odometry
+    output_odom_topic: /fastlio_nav2/axis_diag/minus_z/odom
+    input_cloud_topic: /cloud_registered_body
+    output_cloud_topic: /fastlio_nav2/axis_diag/minus_z/cloud_registered_imu
+
+    fastlio_odom_frame: camera_init
+    fastlio_body_frame: body
+    odom_frame: odom
+    base_frame: base_link
+    imu_frame: imu_link
+    republished_cloud_frame: imu_link
+
+    publish_tf: false
+    publish_odom: false
+    republish_body_cloud: true
+    strict_input_frames: false
+    copy_twist: false
+
+    fastlio_input_already_ros_frame: false
+    fastlio_source_forward_axis: "z"
+    fastlio_source_left_axis: "x"
+    fastlio_source_up_axis: "y"
+    fastlio_source_forward_sign: -1.0
+    fastlio_source_left_sign: -1.0
+    fastlio_source_up_sign: 1.0
+
+    base_to_imu_source: parameters
+    tf_lookup_timeout_sec: 0.05
+    base_to_imu_x: 0.37
+    base_to_imu_y: 0.0
+    base_to_imu_z: 0.29
+    base_to_imu_roll: -0.0058817596
+    base_to_imu_pitch: -0.0053232542
+    base_to_imu_yaw: -0.0055501470

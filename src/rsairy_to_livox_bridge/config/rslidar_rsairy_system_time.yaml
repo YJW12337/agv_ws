@@ -1,0 +1,39 @@
+common:
+  msg_source: 1
+  send_packet_ros: false
+  send_point_cloud_ros: true
+lidar:
+  - driver:
+      lidar_type: RSAIRY
+      msop_port: 6699
+      difop_port: 7788
+      imu_port: 6688
+      user_layer_bytes: 0
+      tail_layer_bytes: 0
+
+      min_distance: 0.5
+      max_distance: 70
+      # raw-rslidar + 轮速 odom 定位直接使用 /rslidar_points 和 /odom。
+      # 轮速 odom 使用本机 ROS 时间，这里也使用系统时间，避免 map->odom 与 odom->base_footprint 时间基不一致。
+      use_lidar_clock: false
+      dense_points: false
+      ts_first_point: true
+
+      start_angle: 0
+      end_angle: 360
+
+      split_frame_mode: 1
+      split_angle: 0
+      num_blks_split: 0
+
+      pcap_repeat: true
+      pcap_rate: 1.0
+      pcap_path: /home/robosense/lidar.pcap
+
+    ros:
+      ros_frame_id: rslidar
+      ros_recv_packet_topic: /rslidar_packets
+      ros_send_packet_topic: /rslidar_packets
+      ros_send_imu_data_topic: /rslidar_imu_data
+      ros_send_point_cloud_topic: /rslidar_points
+      ros_queue_length: 100

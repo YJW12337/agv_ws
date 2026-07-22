@@ -1,0 +1,41 @@
+/**:
+  ros__parameters:
+    input_cloud_topic: /rslidar_points
+    input_imu_topic: /rslidar_imu_data
+    output_lidar_topic: /livox/lidar
+    output_imu_topic: /livox/imu
+    output_frame_id: livox
+
+    # rslidar_sdk POINT_TYPE=XYZIRT publishes absolute per-point seconds here.
+    timestamp_field: timestamp
+
+    # 先在桥接侧减少输入点量，避免 FAST-LIO 长时间追旧帧。
+    point_filter_num: 2
+    min_range: 1.0
+    max_range: 65.0
+    enable_roi: true
+    # ROI 使用原始雷达坐标系；地面车建图先保留车体周围 55m 内和常见高度带。
+    roi_min_x: -65.0
+    roi_max_x: 65.0
+    roi_min_y: -65.0
+    roi_max_y: 65.0
+    roi_min_z: -5.0
+    roi_max_z: 10.0
+    max_line: 96
+    line_modulo: false
+
+    # FAST-LIO Livox preprocess accepts tag groups 0x10 and 0x00.
+    livox_tag: 16
+
+    # rslidar_sdk RSAIRY acceleration is in g, gyro is already rad/s.
+    imu_acc_scale: 9.80665
+    imu_gyro_scale: 1.0
+    imu_time_offset: 0.0
+
+    # Optional axis transforms applied before scaling. Keep identity until measured.
+    imu_acc_transform: [1.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0,
+                        0.0, 0.0, 1.0]
+    imu_gyro_transform: [1.0, 0.0, 0.0,
+                         0.0, 1.0, 0.0,
+                         0.0, 0.0, 1.0]

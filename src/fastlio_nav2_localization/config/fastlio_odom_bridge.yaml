@@ -1,0 +1,55 @@
+fastlio_odom_to_base_node:
+  ros__parameters:
+    # FAST-LIO 当前 checkout 默认发布 camera_init -> body。
+    # 这里把 body 视为内置 IMU 坐标系，再用 base_link -> imu_link 外参换算到底盘中心。
+    fastlio_odom_topic: /Odometry
+    fastlio_odom_frame: camera_init
+    fastlio_body_frame: body
+
+    # Nav2 推荐的连续局部里程计链路。
+    odom_frame: odom
+    base_frame: base_link
+    imu_frame: imu_link
+    output_odom_topic: /fastlio_nav2/odom
+    publish_tf: true
+    publish_odom: true
+    # Nav2/RViz 默认使用系统时间；FAST-LIO/RoboSense 的原始 stamp 可能是雷达运行时间。
+    # 输出给定位和导航的 odom、TF、点云统一重打系统时间，避免 TF_OLD_DATA 和 RViz 只显示 map-frame 点云。
+    restamp_outputs_with_ros_time: true
+
+    # FAST-LIO/RSAIRY 当前输出按现场诊断为 -Z 前、-X 左、Y 上。
+    # 这里统一转换成 ROS/Nav2 的 X 前、Y 左、Z 上：
+    # x_ros=-z_fastlio, y_ros=-x_fastlio, z_ros=y_fastlio。
+    fastlio_source_forward_axis: "z"
+    fastlio_source_left_axis: "x"
+    fastlio_source_up_axis: "y"
+    fastlio_source_forward_sign: -1.0
+    fastlio_source_left_sign: -1.0
+    fastlio_source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    fastlio_input_already_ros_frame: false
+    fastlio_vertical_axis: "y"
+    fastlio_lateral_axis_sign: -1.0
+
+    # 优先从 robot_state_publisher 的静态 TF 读取 base_link -> imu_link。
+    # 若临时不启动 robot_state_publisher，可把 base_to_imu_source 改成 parameters。
+    base_to_imu_source: tf
+    tf_lookup_timeout_sec: 0.05
+    base_to_imu_x: 0.37
+    base_to_imu_y: 0.0
+    base_to_imu_z: 0.29
+    base_to_imu_roll: -0.0058817596
+    base_to_imu_pitch: -0.0053232542
+    base_to_imu_yaw: -0.0055501470
+
+    # 可选：把 FAST-LIO body 系点云转换成 ROS 轴并发布为 imu_link frame，便于后续定位包使用标准 TF 树。
+    republish_body_cloud: true
+    input_cloud_topic: /cloud_registered_body
+    output_cloud_topic: /cloud_registered_imu
+    republished_cloud_frame: imu_link
+
+    # 默认只警告输入 frame 不一致，不直接停掉，避免 FAST-LIO 改名时节点完全无输出。
+    strict_input_frames: false
+
+    # FAST-LIO 的 twist 若直接复制到 base_link 会少掉杆臂修正，默认不发布 twist 数值。
+    copy_twist: false

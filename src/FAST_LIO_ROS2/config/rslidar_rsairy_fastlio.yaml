@@ -1,0 +1,52 @@
+common:
+  msg_source: 1
+  send_packet_ros: false
+  send_point_cloud_ros: true
+lidar:
+  - driver:
+      lidar_type: RSAIRY
+      msop_port: 6699
+      difop_port: 7788
+      imu_port: 6688
+      user_layer_bytes: 0
+      tail_layer_bytes: 0
+
+      min_distance: 0.5
+      max_distance: 70
+      # FAST-LIO 直接使用 RSAIRY 内置 IMU 时，点云和 IMU 都来自同一个 rslidar_sdk，
+      # 默认使用雷达时间。若后续和轮速 odom/系统时间 TF 强绑定，再统一改为 false。
+      use_lidar_clock: true
+      # true 表示丢弃 NaN 点，减少 FAST-LIO 输入压力；ring/timestamp 字段仍会保留。
+      dense_points: true
+      # FAST-LIO 用 header.stamp 作为帧起点，必须使用第一点时间。
+      ts_first_point: true
+
+      start_angle: 0
+      end_angle: 360
+
+      split_frame_mode: 1
+      split_angle: 0
+      num_blks_split: 0
+
+      pcap_repeat: true
+      pcap_rate: 1.0
+      pcap_path: /home/robosense/lidar.pcap
+
+    ros:
+      ros_frame_id: rslidar
+      ros_recv_packet_topic: /rslidar_packets
+      ros_send_packet_topic: /rslidar_packets
+      ros_send_imu_data_topic: /rslidar_imu_data
+      ros_send_point_cloud_topic: /rslidar_points
+      ros_queue_length: 100
+      # /rslidar_imu_data 使用低延迟小队列，避免可靠大队列在订阅端补送旧 IMU。
+      ros_imu_queue_length: 20
+      ros_imu_qos_reliable: false
+      # rslidar_sdk 发布端 IMU 到达节奏日志：用于判断是否 SDK 已经在批量 publish。
+      ros_imu_timing_log_enable: true
+      ros_imu_timing_log_path: mapping_sessions/rslidar_sdk_imu_publish_timing.csv
+      ros_imu_timing_warn_wall_gap_ms: 50.0
+      ros_imu_timing_warn_stamp_gap_ms: 50.0
+      ros_imu_timing_burst_wall_interval_ms: 1.0
+      ros_imu_timing_burst_stamp_interval_ms: 2.0
+      ros_imu_timing_warn_publish_ms: 10.0

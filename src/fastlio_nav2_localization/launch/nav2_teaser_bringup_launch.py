@@ -1,0 +1,357 @@
+import os
+from datetime import datetime
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, SetEnvironmentVariable
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    share_dir = get_package_share_directory("fastlio_nav2_localization")
+    nav2_share = get_package_share_directory("nav2_bringup")
+    robot_share = get_package_share_directory("fastlio_robot_description")
+    fast_lio_share = get_package_share_directory("fast_lio")
+    backend_share = get_package_share_directory("fastlio_loop_backend")
+
+    default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
+    default_odom_bridge_config = os.path.join(share_dir, "config", "fastlio_odom_bridge.yaml")
+    default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml")
+    default_nav2_params = os.path.join(share_dir, "config", "nav2_teaser_params.yaml")
+    default_rviz_config = os.path.join(share_dir, "rviz", "fastlio_nav2_teaser_nav2.rviz")
+    default_robot_launch = os.path.join(robot_share, "launch", "robot_state_publisher_launch.py")
+    default_fastlio_launch = os.path.join(fast_lio_share, "launch", "rsairy_mapping.launch.py")
+    default_rslidar_config = os.path.join(
+        fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation.yaml"
+    )
+    default_fastlio_config = os.path.join(fast_lio_share, "config", "rsairy.yaml")
+    default_runtime_logger_config = os.path.join(
+        backend_share, "config", "fastlio_runtime_logger_rsairy.yaml"
+    )
+    default_navigation_log_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    nav2_navigation_launch = os.path.join(nav2_share, "launch", "navigation_launch.py")
+
+    session_dir = LaunchConfiguration("session_dir")
+    map_yaml = LaunchConfiguration("map")
+    nav2_params_file = LaunchConfiguration("nav2_params_file")
+    odom_bridge_config = LaunchConfiguration("odom_bridge_config")
+    teaser_config = LaunchConfiguration("teaser_config")
+    robot_launch = LaunchConfiguration("robot_launch")
+    fastlio_launch = LaunchConfiguration("fastlio_launch")
+    rslidar_config = LaunchConfiguration("rslidar_config")
+    fastlio_config = LaunchConfiguration("fastlio_config")
+    fastlio_odom_topic = LaunchConfiguration("fastlio_odom_topic")
+    pointcloud_topic = LaunchConfiguration("pointcloud_topic")
+    map_frame = LaunchConfiguration("map_frame")
+    odom_frame = LaunchConfiguration("odom_frame")
+    base_frame = LaunchConfiguration("base_frame")
+    imu_frame = LaunchConfiguration("imu_frame")
+    lidar_frame = LaunchConfiguration("lidar_frame")
+    base_to_imu_source = LaunchConfiguration("base_to_imu_source")
+    republish_body_cloud = LaunchConfiguration("republish_body_cloud")
+    source_already_ros_frame = LaunchConfiguration("source_already_ros_frame")
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    autostart = LaunchConfiguration("autostart")
+    use_respawn = LaunchConfiguration("use_respawn")
+    log_level = LaunchConfiguration("log_level")
+    aux_output = LaunchConfiguration("aux_output")
+    teaser_output = LaunchConfiguration("teaser_output")
+    rviz = LaunchConfiguration("rviz")
+    rviz_config = LaunchConfiguration("rviz_config")
+    start_robot_description = LaunchConfiguration("start_robot_description")
+    preview_identity_robot_tf = LaunchConfiguration("preview_identity_robot_tf")
+    start_fastlio = LaunchConfiguration("start_fastlio")
+    start_odom_bridge = LaunchConfiguration("start_odom_bridge")
+    odom_bridge_enable_odom_input = LaunchConfiguration("odom_bridge_enable_odom_input")
+    odom_bridge_publish_tf = LaunchConfiguration("odom_bridge_publish_tf")
+    odom_bridge_publish_odom = LaunchConfiguration("odom_bridge_publish_odom")
+    odom_bridge_output_odom_topic = LaunchConfiguration("odom_bridge_output_odom_topic")
+    start_teaser = LaunchConfiguration("start_teaser")
+    start_nav2 = LaunchConfiguration("start_nav2")
+    enable_fastlio_runtime_logger = LaunchConfiguration("enable_fastlio_runtime_logger")
+    runtime_logger_config = LaunchConfiguration("runtime_logger_config")
+    navigation_log_name = LaunchConfiguration("navigation_log_name")
+    navigation_log_dir = PathJoinSubstitution([session_dir, "导航log", navigation_log_name])
+
+    remappings = [("/tf", "tf"), ("/tf_static", "tf_static")]
+
+    return LaunchDescription([
+        SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"),
+
+        DeclareLaunchArgument(
+            "session_dir",
+            default_value=default_session_dir,
+            description="包含 poses_optimized.txt、keyframes、red_yellow_removed_map.pcd 和 Nav2 高程静态图的建图 session。",
+        ),
+        DeclareLaunchArgument(
+            "map",
+            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map_fixed.yaml"]),
+            description="Nav2 map_server 加载的高程静态地图 yaml；默认使用与在线 -Z 前、-X 左轴向一致的 fixed 图。",
+        ),
+        DeclareLaunchArgument(
+            "nav2_params_file",
+            default_value=default_nav2_params,
+            description="不启动 AMCL、由 TEASER 发布 map->odom 的 Nav2 参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_config",
+            default_value=default_odom_bridge_config,
+            description="FAST-LIO odom -> base_link 桥接参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "teaser_config",
+            default_value=default_teaser_config,
+            description="TEASER++/GICP 重定位参数文件。",
+        ),
+        DeclareLaunchArgument("robot_launch", default_value=default_robot_launch, description="机器人 URDF/TF 启动文件。"),
+        DeclareLaunchArgument("fastlio_launch", default_value=default_fastlio_launch, description="RSAIRY 原生 PointCloud2 + IMU 直连 FAST-LIO 启动文件。"),
+        DeclareLaunchArgument("rslidar_config", default_value=default_rslidar_config, description="RSAIRY 直连导航驱动参数文件。"),
+        DeclareLaunchArgument("fastlio_config", default_value=default_fastlio_config, description="RSAIRY 原生点云 FAST-LIO 参数文件。"),
+        DeclareLaunchArgument("fastlio_odom_topic", default_value="/Odometry"),
+        DeclareLaunchArgument("pointcloud_topic", default_value="/cloud_registered_imu"),
+        DeclareLaunchArgument("map_frame", default_value="map"),
+        DeclareLaunchArgument("odom_frame", default_value="odom"),
+        DeclareLaunchArgument("base_frame", default_value="base_link"),
+        DeclareLaunchArgument("imu_frame", default_value="imu_link"),
+        DeclareLaunchArgument("lidar_frame", default_value="imu_link"),
+        DeclareLaunchArgument("base_to_imu_source", default_value="tf"),
+        DeclareLaunchArgument("republish_body_cloud", default_value="true"),
+        DeclareLaunchArgument("source_already_ros_frame", default_value="true"),
+        DeclareLaunchArgument("use_sim_time", default_value="false"),
+        DeclareLaunchArgument("autostart", default_value="true"),
+        DeclareLaunchArgument("use_respawn", default_value="false"),
+        DeclareLaunchArgument("log_level", default_value="warn"),
+        DeclareLaunchArgument(
+            "aux_output",
+            default_value="log",
+            description="辅助节点输出位置。默认 log 保持终端干净；调试驱动/Nav2 时可设为 screen。",
+        ),
+        DeclareLaunchArgument(
+            "teaser_output",
+            default_value="screen",
+            description="TEASER 定位节点输出位置。默认 screen 只打印精简定位状态。",
+        ),
+        DeclareLaunchArgument("rviz", default_value="true", description="启动带 /initialpose 和 Nav2 Goal 工具的 RViz。"),
+        DeclareLaunchArgument("rviz_config", default_value=default_rviz_config, description="RViz 配置。"),
+        DeclareLaunchArgument("start_robot_description", default_value="true", description="启动 robot_state_publisher 发布车体模型和静态 TF。"),
+        DeclareLaunchArgument(
+            "preview_identity_robot_tf",
+            default_value="false",
+            description="仅用于 RViz 车模诊断：临时发布 identity map->odom 和 odom->base_link；正式导航保持 false。",
+        ),
+        DeclareLaunchArgument("start_fastlio", default_value="true", description="启动 RSAIRY 驱动和原生点云直连 FAST-LIO。"),
+        DeclareLaunchArgument(
+            "start_odom_bridge",
+            default_value="true",
+            description="启动 FAST-LIO odom/点云桥接；轮速 odom 模式下可只保留点云转发。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_enable_odom_input",
+            default_value="true",
+            description="是否订阅 FAST-LIO /Odometry。轮速 odom 模式设为 false。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_publish_tf",
+            default_value="true",
+            description="是否由桥接节点发布 odom->base_link。轮速 odom 模式设为 false。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_publish_odom",
+            default_value="true",
+            description="是否由桥接节点发布 /fastlio_nav2/odom。轮速 odom 模式设为 false。",
+        ),
+        DeclareLaunchArgument("odom_bridge_output_odom_topic", default_value="/fastlio_nav2/odom"),
+        DeclareLaunchArgument("start_teaser", default_value="true", description="启动 TEASER++/GICP 定位后端。"),
+        DeclareLaunchArgument("start_nav2", default_value="true", description="启动 Nav2 map_server 和 navigation，不启动 AMCL。"),
+        DeclareLaunchArgument(
+            "enable_fastlio_runtime_logger",
+            default_value="true",
+            description="FAST-LIO 存在时记录每帧 odom、时序和配准质量。",
+        ),
+        DeclareLaunchArgument(
+            "runtime_logger_config",
+            default_value=default_runtime_logger_config,
+            description="FAST-LIO runtime logger 参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "navigation_log_name",
+            default_value=default_navigation_log_name,
+            description="当前地图下导航日志的时间目录名。",
+        ),
+
+        GroupAction(
+            actions=[
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(robot_launch),
+                    launch_arguments={
+                        "rviz": "false",
+                        "use_sim_time": use_sim_time,
+                        "output": aux_output,
+                    }.items(),
+                ),
+            ],
+            scoped=True,
+            condition=IfCondition(start_robot_description),
+        ),
+        Node(
+            package="tf2_ros",
+            executable="static_transform_publisher",
+            name="preview_identity_map_to_odom",
+            arguments=["--frame-id", map_frame, "--child-frame-id", odom_frame],
+            condition=IfCondition(preview_identity_robot_tf),
+            output=aux_output,
+        ),
+        Node(
+            package="tf2_ros",
+            executable="static_transform_publisher",
+            name="preview_identity_odom_to_base",
+            arguments=["--frame-id", odom_frame, "--child-frame-id", base_frame],
+            condition=IfCondition(preview_identity_robot_tf),
+            output=aux_output,
+        ),
+        GroupAction(
+            actions=[
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(fastlio_launch),
+                    launch_arguments={
+                        "rslidar_config": rslidar_config,
+                        "fastlio_config": fastlio_config,
+                        "start_rslidar": "true",
+                        "rviz": "false",
+                        "output": aux_output,
+                        "use_sim_time": use_sim_time,
+                        # 导航总 launch 负责 runtime logger，子 launch 只负责雷达与 FAST-LIO。
+                        "enable_runtime_logger": "false",
+                        "output_dir": navigation_log_dir,
+                    }.items(),
+                ),
+            ],
+            scoped=True,
+            condition=IfCondition(start_fastlio),
+        ),
+        Node(
+            package="fastlio_loop_backend",
+            executable="fastlio_runtime_logger_node",
+            name="fastlio_runtime_logger_node",
+            output=aux_output,
+            parameters=[
+                runtime_logger_config,
+                {
+                    # output_dir 优先级最高，最终目录为 <当前地图>/导航log/<时间>/log/。
+                    "output_dir": navigation_log_dir,
+                    "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                },
+            ],
+            condition=IfCondition(PythonExpression([
+                "'", start_fastlio, "'.lower() in ['true', '1'] and '",
+                enable_fastlio_runtime_logger, "'.lower() in ['true', '1']",
+            ])),
+        ),
+        Node(
+            package="fastlio_nav2_localization",
+            executable="fastlio_odom_to_base_node",
+            name="fastlio_odom_to_base_node",
+            output=aux_output,
+            parameters=[
+                odom_bridge_config,
+                {
+                    "fastlio_odom_topic": fastlio_odom_topic,
+                    "odom_frame": odom_frame,
+                    "base_frame": base_frame,
+                    "imu_frame": imu_frame,
+                    "base_to_imu_source": base_to_imu_source,
+                    "enable_odom_input": ParameterValue(odom_bridge_enable_odom_input, value_type=bool),
+                    "publish_tf": ParameterValue(odom_bridge_publish_tf, value_type=bool),
+                    "publish_odom": ParameterValue(odom_bridge_publish_odom, value_type=bool),
+                    "output_odom_topic": odom_bridge_output_odom_topic,
+                    "republish_body_cloud": ParameterValue(republish_body_cloud, value_type=bool),
+                },
+            ],
+            condition=IfCondition(start_odom_bridge),
+        ),
+        Node(
+            package="fastlio_nav2_localization",
+            executable="teaser_feature_relocalization_node",
+            name="teaser_feature_relocalization_node",
+            output=teaser_output,
+            parameters=[
+                teaser_config,
+                {
+                    "session_dir": session_dir,
+                    "pointcloud_topic": pointcloud_topic,
+                    "map_frame": map_frame,
+                    "odom_frame": odom_frame,
+                    "base_frame": base_frame,
+                    "lidar_frame": lidar_frame,
+                    "enable_manual_initial_pose": True,
+                    "manual_initial_pose_topic": "/initialpose",
+                    "source_already_ros_frame": ParameterValue(source_already_ros_frame, value_type=bool),
+                    # RViz 使用这组通用话题直接观察 TEASER 匹配过程。
+                    "local_submap_topic": "/fastlio_nav2/local_submap",
+                    "target_submap_topic": "/fastlio_nav2/target_submap",
+                    "aligned_submap_topic": "/fastlio_nav2/aligned_submap",
+                },
+            ],
+            condition=IfCondition(start_teaser),
+        ),
+        Node(
+            package="nav2_map_server",
+            executable="map_server",
+            name="map_server",
+            output=aux_output,
+            parameters=[
+                nav2_params_file,
+                {
+                    "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                    "yaml_filename": ParameterValue(map_yaml, value_type=str),
+                },
+            ],
+            arguments=["--ros-args", "--log-level", log_level],
+            remappings=remappings,
+            condition=IfCondition(start_nav2),
+        ),
+        Node(
+            package="nav2_lifecycle_manager",
+            executable="lifecycle_manager",
+            name="lifecycle_manager_localization",
+            output=aux_output,
+            parameters=[
+                {"use_sim_time": ParameterValue(use_sim_time, value_type=bool)},
+                {"autostart": ParameterValue(autostart, value_type=bool)},
+                {"node_names": ["map_server"]},
+            ],
+            arguments=["--ros-args", "--log-level", log_level],
+            condition=IfCondition(start_nav2),
+        ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(nav2_navigation_launch),
+            launch_arguments={
+                "namespace": "",
+                "use_sim_time": use_sim_time,
+                "autostart": autostart,
+                "params_file": nav2_params_file,
+                "use_composition": "False",
+                "use_respawn": use_respawn,
+                "container_name": "nav2_container",
+                "log_level": log_level,
+            }.items(),
+            condition=IfCondition(start_nav2),
+        ),
+        Node(
+            package="rviz2",
+            executable="rviz2",
+            name="fastlio_nav2_teaser_nav2_rviz",
+            arguments=["-d", rviz_config],
+            output=aux_output,
+            additional_env={
+                "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+                "LIBGL_ALWAYS_SOFTWARE": "0",
+                "OGRE_RTT_MODE": "FBO",
+            },
+            condition=IfCondition(rviz),
+        ),
+    ])

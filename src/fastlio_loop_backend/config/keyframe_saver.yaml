@@ -1,0 +1,24 @@
+keyframe_saver_node:
+  ros__parameters:
+    cloud_topic: /cloud_registered_body
+    odom_topic: /Odometry
+    keyframe_topic: /fastlio_loop/keyframe
+    output_root_dir: mapping_sessions
+    # Empty session_name creates a timestamp folder, e.g. 2026-05-19_18-30-00.
+    session_name: ""
+    # Optional full session path. Leave empty to use output_root_dir/session_name.
+    output_dir: ""
+
+    translation_threshold_m: 0.5
+    rotation_threshold_deg: 15.0
+    # Higher density helps turns and later map rebuilding; distance/rotation gates still apply.
+    time_threshold_sec: 0.8
+    # Match cloud and odom by nearest header stamp. Keep this tight for fast rotations.
+    max_pair_time_diff_sec: 0.03
+    sync_buffer_size: 300
+    # 关键帧过小会让 Scan Context/GICP/地图重建都缺几何约束；低于该值直接不保存。
+    min_points: 800
+
+    save_first_keyframe: true
+    reset_session: false
+    use_sensor_origin_in_pcd: false

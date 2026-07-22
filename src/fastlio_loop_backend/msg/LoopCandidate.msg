@@ -1,0 +1,12 @@
+std_msgs/Header header
+uint32 current_id
+uint32 candidate_id
+float64 yaw_diff_deg
+float64 sc_distance
+string session_dir
+string current_pcd_path
+string candidate_pcd_path
+string source
+float64 descriptor_score
+bool has_initial_guess
+geometry_msgs/Pose initial_guess

@@ -1,0 +1,53 @@
+pose_graph_optimizer_offline_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_raw.txt
+    loop_edges_file: loop_edges_verified.txt
+    output_poses_file: poses_optimized_relaxed.txt
+    used_loop_edges_file: loop_edges_used_relaxed.txt
+    pruned_loop_edges_file: loop_edges_pruned_relaxed.txt
+    residuals_file: loop_residuals_relaxed.txt
+
+    prior_xyz_sigma_m: 0.000001
+    prior_rpy_sigma_deg: 0.000001
+    odom_xyz_sigma_m: 0.08
+    odom_rpy_sigma_deg: 1.5
+    loop_xyz_sigma_m: 0.20
+    loop_rpy_sigma_deg: 3.0
+    loop_huber_k: 1.345
+
+    # Relaxed experiment profile. Keep this separate from the default conservative profile.
+    enable_loop_quality_filter: true
+    max_loop_fitness: 0.20
+    min_loop_overlap: 0.70
+    max_loop_sc_distance: 0.25
+    max_loop_translation_m: 1.20
+    # FAST-LIO 原始坐标中 y 是竖直轴；max_loop_abs_z_m 实际按该轴检查高度差。
+    vertical_axis: "y"
+    max_loop_abs_z_m: 0.80
+    max_loop_abs_yaw_correction_deg: 25.0
+
+    # Allow moderate disagreement with raw FAST-LIO poses to test whether larger loop corrections help.
+    enable_raw_consistency_filter: true
+    max_raw_loop_residual_translation_m: 0.25
+    max_raw_loop_residual_rotation_deg: 3.0
+
+    # Still require a nearby closure cluster in relaxed mode; only the transform-consistency window is looser.
+    enable_cluster_consistency_filter: true
+    cluster_current_id_window: 12
+    cluster_candidate_id_window: 12
+    cluster_min_size: 3
+    cluster_min_distinct_current_ids: 2
+    cluster_min_distinct_candidate_ids: 2
+    max_cluster_delta_translation_m: 0.20
+    max_cluster_delta_rotation_deg: 3.0
+
+    # Keep one strong edge per nearby closure cluster so relaxed mode does not over-weight repeats.
+    dedup_current_id_window: 10
+    dedup_candidate_id_window: 5
+
+    enable_residual_pruning: true
+    max_residual_prune_passes: 2
+    max_loop_residual_translation_m: 0.50
+    max_loop_residual_rotation_deg: 10.0
+    optimizer_max_iterations: 100

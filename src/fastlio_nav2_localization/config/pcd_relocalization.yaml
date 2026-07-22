@@ -1,0 +1,133 @@
+pcd_relocalization_node:
+  ros__parameters:
+    # 历史建图 session。需要包含 poses_optimized.txt、keyframes/*.pcd 和 red_yellow_removed_map.pcd。
+    session_dir: mapping_sessions/2026-06-05
+    poses_file: poses_optimized.txt
+    keyframes_dir: keyframes
+    global_map_pcd: red_yellow_removed_map.pcd
+
+    # 默认使用 fastlio_odom_to_base_node 输出的 Nav2 标准链路。
+    pointcloud_topic: /cloud_registered_imu
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    lidar_frame: imu_link
+    tf_lookup_timeout_sec: 0.10
+    use_latest_tf_on_extrapolation: true
+
+    # 局部子图累计。点云先变到 odom，配准前再变回当前 lidar/base 局部坐标。
+    min_accumulated_frames: 3
+    max_accumulated_frames: 30
+    local_submap_duration_sec: 8.0
+    local_submap_radius_m: 35.0
+    local_submap_voxel_leaf_size: 0.25
+    relocalization_period_sec: 2.0
+    # 已定位后高频重发最近一次 map->odom，避免 RViz/Nav2 点云时间戳比 TF 新而排队丢帧。
+    map_odom_publish_period_sec: 0.05
+    # 单节点状态机：启动全局定位，成功后转 odom prior 局部 GICP，连续失败后全局恢复。
+    localization_mode: auto
+    use_odom_prior_tracking: true
+    odom_prior_target_radius_m: 12.0
+    local_tracking_failures_before_global: 3
+    global_recovery_min_interval_sec: 5.0
+    relocalize_once: false
+
+    # 坐标轴约定：
+    # - 历史 FAST-LIO session/PCD 按现场诊断为 -Z 前、-X 左、Y 上；
+    # - 节点加载历史数据时会统一转换到 ROS/Nav2 的 X 前、Y 左、Z 上；
+    # - 当前输入默认来自 fastlio_odom_to_base_node 的 /cloud_registered_imu，已经是 ROS 轴。
+    num_rings: 20
+    num_sectors: 90
+    min_radius_m: 1.0
+    max_radius_m: 9.0
+    height_offset_m: 0.0
+    # 只作用于 Scan Context 描述子，不影响 GICP/NDT 配准点云。
+    # 半球雷达会扫到天花板，SC 又取每个 bin 的最大高度；这里保留中低高度结构，避免天花板主导检索。
+    enable_descriptor_z_filter: true
+    descriptor_min_z_m: -0.2
+    descriptor_max_z_m: 1.6
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: -1.0
+    source_left_sign: -1.0
+    source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    input_vertical_axis: "y"
+    input_lateral_axis_sign: -1.0
+    source_already_ros_frame: true
+    level_cloud: true
+    descriptor_keyframe_stride: 1
+    # 全局初始/恢复定位使用 cleaned map 滑动子图数据库，不再把 raw keyframe 当主路径。
+    descriptor_database_mode: sliding_corrected_submaps
+    submap_window_size: 8
+    submap_stride: 4
+    submap_min_window_poses: 3
+    submap_pose_crop_radius_m: 5.0
+    use_corrected_map_descriptors: true
+    descriptor_submap_radius_m: 9.0
+    fallback_to_raw_keyframe_descriptors: false
+    fallback_to_raw_keyframe_target: false
+    top_k_candidates: 15
+    initial_top_k_candidates: 30
+    global_recovery_top_k_candidates: 15
+    enable_candidate_spatial_dedup: true
+    candidate_spatial_dedup_radius_m: 3.0
+    candidate_neighbor_expansion: 1
+    # 去掉天花板后 SC 绝对距离会变大；这里让 SC 主要负责排序，最终仍由 GICP 质量和多帧投票确认。
+    max_sc_distance: 0.55
+    min_descriptor_nonzero_bins: 80
+    min_match_valid_sectors: 10
+
+    # corrected/global submap 裁剪。优先从 red_yellow_removed_map.pcd 按候选位姿裁剪。
+    global_map_voxel_leaf_size: 0.20
+    target_submap_radius_m: 22.0
+    fallback_keyframe_half_window: 5
+    min_source_points: 500
+    min_target_points: 1000
+
+    # 配准后端可选 small_gicp 或 ndt；默认 small_gicp。
+    registration_backend: small_gicp
+    registration_voxel_leaf_size: 0.30
+    enable_source_range_filter: true
+    source_min_range_m: 1.0
+    source_max_range_m: 35.0
+    enable_source_z_filter: true
+    source_min_z_m: -1.2
+    source_max_z_m: 3.0
+    gicp_max_iterations: 48
+    gicp_max_correspondence_distance: 2.0
+    gicp_transformation_epsilon: 0.0001
+    gicp_euclidean_fitness_epsilon: 0.0001
+    fitness_score_max_range: 2.0
+    small_gicp_num_threads: 6
+    small_gicp_correspondence_randomness: 15
+    small_gicp_rotation_epsilon: 0.0001
+    ndt_resolution: 1.0
+    ndt_step_size: 0.10
+
+    # 宽松诊断门槛：先让初始定位进入投票/发布，再根据 RViz 效果逐步收紧。
+    max_fitness_score: 1.00
+    overlap_distance_m: 0.65
+    min_overlap_ratio: 0.12
+    max_candidate_translation_m: 15.0
+    max_z_diff_m: 1.5
+    max_roll_pitch_deg: 12.0
+    max_map_odom_roll_pitch_deg: 5.0
+    publish_planar_map_to_odom: true
+    constrain_registration_to_ground_vehicle: true
+    planar_map_odom_z: 0.0
+    max_yaw_correction_deg: 80.0
+    max_map_odom_jump_m: 2.0
+    max_map_odom_jump_yaw_deg: 20.0
+    require_initial_confirmation: true
+    initial_confirmation_count: 2
+    initial_vote_window_size: 6
+    initial_confirmation_max_translation_m: 2.0
+    initial_confirmation_max_yaw_deg: 20.0
+
+    publish_debug_clouds: true
+    local_submap_topic: /fastlio_nav2/local_submap
+    target_submap_topic: /fastlio_nav2/target_submap
+    aligned_submap_topic: /fastlio_nav2/aligned_submap
+    status_topic: /fastlio_nav2/relocalization_status

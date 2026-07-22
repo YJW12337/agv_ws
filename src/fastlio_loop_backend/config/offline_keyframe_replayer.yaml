@@ -1,0 +1,34 @@
+offline_keyframe_replayer_node:
+  ros__parameters:
+    # 历史建图 session 目录，里面应包含 poses_optimized.txt 和 keyframes/。
+    session_dir: mapping_sessions
+    poses_file: poses_optimized.txt
+
+    # 只重发历史关键帧，不订阅其他话题；RViz 主要看下面的点云和轨迹话题。
+    publish_keyframe_msg: true
+    keyframe_topic: /fastlio_loop/replay/keyframe
+
+    # 下面几个话题用于 RViz 查看重播过程。
+    current_cloud_topic: /fastlio_loop/replay/current_cloud
+    accumulated_cloud_topic: /fastlio_loop/replay/accumulated_cloud
+    odom_topic: /fastlio_loop/replay/odom
+    path_topic: /fastlio_loop/replay/path
+
+    fixed_frame_id: map
+    keyframe_cloud_frame_id: body
+    child_frame_id: base_link
+
+    # 默认固定频率播放，适合观察；需要按采集时间间隔播放时改 use_recorded_timing=true。
+    replay_rate_hz: 2.0
+    use_recorded_timing: false
+    recorded_time_speed: 1.0
+    use_original_timestamps: false
+    repeat: false
+    start_keyframe_id: -1
+    end_keyframe_id: -1
+
+    publish_current_cloud: true
+    publish_accumulated_cloud: true
+    accumulated_publish_stride: 1
+    publish_odom: true
+    publish_path: true

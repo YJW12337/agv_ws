@@ -1,0 +1,97 @@
+btc_loop_detector_node:
+  ros__parameters:
+    # 节点运行与输出。
+    keyframe_topic: /fastlio_loop/keyframe
+    loop_candidate_topic: /fastlio_loop/loop_candidate
+    offline_mode: false
+    session_dir: ""
+    poses_file: poses_raw.txt
+    publish_loop_candidates: true
+    write_loop_edges: true
+    loop_edges_file: loop_edges_btc.txt
+    overwrite_loop_edges: false
+    candidate_source: btc
+    # BTC 底层完成 candidate_verify 后输出前 5 个候选，交给反向序列与跨描述子融合继续筛选。
+    top_k_candidates: 5
+    # 中心关键帧前后各 2 帧经 poses_raw/Keyframe.pose 运动补偿后共同生成描述子。
+    # 设为 0 可恢复旧的单帧描述子路径。
+    descriptor_submap_half_window: 0
+    # 在线输入空闲 3 秒后补齐尾部两帧；设为 0 可关闭空闲 flush。
+    descriptor_submap_flush_timeout_sec: 3.0
+    # 官方实现只拒绝描述子为空的帧；这里保持同等语义。
+    min_btc_descriptors: 1
+    min_loop_score: 0.0
+    publish_initial_guess: true
+    write_debug_stats: true
+    debug_stats_file: btc_debug_stats.csv
+    overwrite_debug_stats: false
+
+    # 官方示例风格的描述子可视化。正常回环默认关闭，调试 launch 会覆盖为 true。
+    # 发布内容直接来自本节点刚执行完 GenerateBtcDescs 的同一份输入与输出。
+    publish_descriptor_visualization: false
+    descriptor_visualization_frame_id: btc_descriptor_frame
+    current_cloud_topic: /cloud_current
+    key_points_topic: /cloud_key_points
+    descriptor_line_topic: /descriptor_line
+    binary_summary_topic: /binary_summary
+    # 仅离线可视化时限速；0 表示不等待、按正常回环速度运行。
+    descriptor_visualization_rate_hz: 0.0
+    visualization_start_keyframe_id: -1
+    visualization_end_keyframe_id: -1
+    stop_after_visualization_end: false
+    binary_summary_text_scale: 0.35
+    descriptor_line_width: 0.035
+
+    # RSAIRY/Fast-LIO 原始点云为 Z 前、X 左、Y 上，BTC 内部统一成 X 前、Y 左、Z 上。
+    source_forward_axis: "z"
+    source_left_axis: "x"
+    source_up_axis: "y"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+
+    # 官方 BTC 输入不额外裁剪或预降采样；btc_voxel_size 在内部负责平面体素化。
+    enable_range_filter: true
+    min_range_m: 1.0
+    max_range_m: 15.0
+    enable_z_filter: false
+    min_z_m: -5.0
+    max_z_m: 5.0
+    voxel_leaf_size: 0.0
+
+    # 二值描述子参数，对应官方 btc_indoor.yaml。
+    useful_corner_num: 500
+    plane_detection_thre: 0.01
+    plane_merge_normal_thre: 0.1
+    plane_merge_dis_thre: 0.3
+    # 官方名称 voxel_size；ROS2 节点使用 btc_voxel_size，避免与输入点云降采样混淆。
+    btc_voxel_size: 0.5
+    voxel_init_num: 10
+    # 最多使用三个大平面，并避免地面/天花板等近似平行平面占满名额。
+    proj_plane_num: 2
+    proj_plane_min_normal_angle_deg: 30.0
+    proj_image_resolution: 0.2
+    proj_image_high_inc: 0.1
+    proj_dis_min: -1.0
+    proj_dis_max: 4.0
+    summary_min_thre: 5.0
+    line_filter_enable: 0
+
+    # BTC 三角描述子参数。
+    descriptor_near_num: 10.0
+    descriptor_min_len: 1.0
+    descriptor_max_len: 10.0
+    # 官方名称 max_constrait_dis。
+    non_max_suppression_radius: 0.8
+    # 官方名称 triangle_resolution。
+    std_side_resolution: 0.2
+
+    # 候选检索与 BTC 内部平面几何验证参数。
+    skip_near_num: 60
+    candidate_num: 50
+    similarity_threshold: 0.7
+    rough_dis_threshold: 0.01
+    normal_threshold: 0.2
+    dis_threshold: 0.5
+    # 官方名称 icp_threshold；该值是平面有效匹配比例，不是 small-GICP fitness。
+    btc_icp_threshold: 0.2

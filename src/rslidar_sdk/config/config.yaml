@@ -1,0 +1,57 @@
+common:
+  msg_source: 1                         # 0：不使用雷达
+                                        # 1：从在线雷达接收 packet 数据
+                                        # 2：从 ROS/ROS2 话题接收 packet 数据
+                                        # 3：从 Pcap 文件读取 packet 数据
+  send_packet_ros: false                # true：通过 ROS/ROS2 发布原始 packet，常用于录包
+  send_point_cloud_ros: true            # true：通过 ROS/ROS2 发布点云
+lidar:
+  - driver:
+      lidar_type: RSAIRY             #  雷达型号：RS16、RS32、RSBP、RSAIRY、RSFAIRY、RSHELIOS、RSHELIOS_16P、RS128、RS80、RS48、RSP128、RSP80、RSP48、
+                                      #           RSM1、RSM1_JUMBO、RSM2、RSM3、RSE1、RSMX、RSEMX。
+                                   
+      msop_port: 6699              #  雷达 MSOP 数据端口
+      difop_port: 7788             #  雷达 DIFOP 数据端口。注意：RSEMX 同时存在 DIFOP1/DIFOP2 时使用 DIFOP2 端口，默认 7766。
+      imu_port: 6688               #  雷达 IMU 数据端口，仅 RSAIRY、RSE1 使用；0 表示不接收 IMU。
+                                   #  使用 IMU 前，需要在 CMakeLists.txt 中开启 ENABLE_IMU_DATA_PARSE。
+      user_layer_bytes: 0          #  用户层字节数；0 表示没有用户层。
+      tail_layer_bytes: 0          #  尾部层字节数；0 表示没有尾部层。
+
+
+      min_distance: 0.2            #  点云最小距离，低于该距离的点会被过滤
+      max_distance: 200            #  点云最大距离；通常为 200，RSEMX 可为 300
+      use_lidar_clock: true        #  true：使用雷达时间作为消息时间戳
+                                   #  false：使用主机系统时间作为消息时间戳
+      dense_points: false          #  true：丢弃 NaN 点；false：保留 NaN 点
+      
+      ts_first_point: true         #  true：点云 header 时间戳使用本帧第一个点时间；false：使用本帧最后一个点时间。
+                                   #  该参数主要用于机械式雷达；桥接到 FAST-LIO 时建议使用第一个点时间。
+
+      start_angle: 0               #  点云起始角度
+      end_angle: 360               #  点云结束角度
+
+      split_frame_mode: 1          #  分帧模式；1 表示按角度分帧，机械式雷达常用
+      split_angle: 0               #  按角度分帧时的切帧角度，0 表示从 0 度附近切帧
+      num_blks_split: 0            #  按固定 block 数分帧时使用；当前分帧模式下不使用
+
+                                   #  msg_source 为 3 时，以下 Pcap 参数生效
+      pcap_repeat: true            #  true：Pcap 文件循环播放
+      pcap_rate: 1.0               #  Pcap 文件读取倍率
+      pcap_path: /home/robosense/lidar.pcap # Pcap 文件路径
+
+    ros:
+      ros_frame_id: rslidar                           # 原始 packet、点云和 IMU 消息使用的 frame_id
+      ros_recv_packet_topic: /rslidar_packets         # 从 ROS 接收雷达 packet 的话题
+      ros_send_packet_topic: /rslidar_packets         # 向 ROS 发布雷达 packet 的话题
+      ros_send_imu_data_topic: /rslidar_imu_data      # 向 ROS 发布 IMU 数据的话题
+      ros_send_point_cloud_topic: /rslidar_points     # 向 ROS 发布点云的话题
+      ros_queue_length: 100                           # 话题 QoS history depth
+      ros_imu_queue_length: 20                        # IMU 发布 QoS depth，直连 FAST-LIO 时用小队列追实时
+      ros_imu_qos_reliable: false                     # false 为 best_effort，避免可靠队列补送旧 IMU
+      ros_imu_timing_log_enable: true                 # 记录 SDK 发布端 IMU wall/header 间隔
+      ros_imu_timing_log_path: mapping_sessions/rslidar_sdk_imu_publish_timing.csv
+      ros_imu_timing_warn_wall_gap_ms: 50.0
+      ros_imu_timing_warn_stamp_gap_ms: 50.0
+      ros_imu_timing_burst_wall_interval_ms: 1.0
+      ros_imu_timing_burst_stamp_interval_ms: 2.0
+      ros_imu_timing_warn_publish_ms: 10.0
