@@ -1,6 +1,6 @@
 # fastlio_nav2_localization
 
-这个包负责把 RSAIRY 原生点云直连 FAST-LIO、重定位、`map -> odom` TF、轮速或 FAST-LIO odom、Nav2 静态地图串成一条定位启动链路。
+这个包负责把 RSAIRY 原生点云直连 FAST-LIO、重定位、`map -> odom` TF、轮速或 FAST-LIO odom、Nav2 静态地图和局部体素避障串成一条导航链路。
 
 导航与建图统一使用 `rslidar_sdk -> /rslidar_points + /rslidar_imu_data -> FAST-LIO RSAIRY handler`。
 不再经过 `rsairy_to_livox_bridge`，因此不再使用 `/livox/lidar`、`/livox/imu` 或 Livox CustomMsg 重打包。
@@ -10,7 +10,8 @@
 - `/map`：由 Nav2 `map_server` 发布静态占据栅格。
 - `map -> odom`：由重定位节点发布，默认是 `teaser_feature_relocalization_node`。
 - `odom -> base_link` 或 `odom -> base_footprint`：由 FAST-LIO odom bridge 或轮速 odom 发布。
-- 当前点云：可用 FAST-LIO 去畸变后的 `/cloud_registered_imu`，也可用原始雷达 `/rslidar_points`。
+- 当前定位点云：可用 FAST-LIO 去畸变后的 `/cloud_registered_imu`，也可用原始雷达 `/rslidar_points`。
+- 局部避障点云：只使用完成去畸变和 ROS 轴转换的 `/cloud_registered_imu`。
 
 不要同时启动多个 `map -> odom` 发布者，例如 AMCL、TEASER、PCD 重定位、BEVPlace verifier 同时发布 TF 会互相打架。
 
@@ -30,6 +31,7 @@
 | 节点 | 作用 | 主要输入 | 主要输出 |
 | --- | --- | --- | --- |
 | `fastlio_odom_to_base_node` | 把 FAST-LIO odom 转成 Nav2 可用 odom/TF，并可重发布 body 点云 | `/Odometry`、`/cloud_registered_body` | `/fastlio_nav2/odom`、`odom -> base_link`、`/cloud_registered_imu` |
+| `local_obstacle_cloud_filter_node` | 按地面高度、距离裁剪去畸变点云，并分别体素化障碍标记云和清障射线云 | `/cloud_registered_imu`、TF | `/fastlio_nav2/local_obstacles`、`/fastlio_nav2/local_clearing` |
 | `teaser_feature_relocalization_node` | 主用重定位节点；Scan Context 找候选，TEASER/ICP 配准，发布 `map -> odom` | `/cloud_registered_imu` 或 `/rslidar_points`、`/initialpose`、可选 `/odom` 运动门控 | `map -> odom`、`/fastlio_nav2/teaser/status`、局部/目标/对齐点云 |
 | `pcd_relocalization_node` | 旧版 PCD 重定位节点，支持 small_gicp/NDT | 当前点云 | `map -> odom`、状态和调试点云 |
 | `initial_submap_localization_node` | 使用 `pcd_relocalization_node.cpp` 编译出的初始子图定位版本 | 当前点云 | 初始定位结果和调试点云 |
@@ -50,10 +52,10 @@
 
 | Launch | 启动内容 | 适用场景 |
 | --- | --- | --- |
-| `nav2_teaser_bringup_launch.py` | robot TF、RSAIRY 直连 FAST-LIO、FAST-LIO odom bridge、TEASER 重定位、Nav2 `map_server`、Nav2 navigation、RViz | 主链路：FAST-LIO 点云/odom + TEASER + Nav2 |
-| `nav2_bevplace_bringup_launch.py` | robot TF、RSAIRY 直连 FAST-LIO、odom bridge、BEVPlace A_all、全局 small_gicp verifier、poses_optimized 局部跟踪、Nav2、RViz | BEVPlace/人工初值启动，odom prior + GICP 持续校正 |
-| `nav2_teaser_wheel_odom_bringup_launch.py` | 在主链路外加 `base_footprint -> base_link` 静态 TF；Nav2 使用 `/odom`；FAST-LIO 只提供点云 | 轮速 odom 替代 FAST-LIO odom |
-| `nav2_teaser_raw_rslidar_wheel_odom_bringup_launch.py` | `rslidar_sdk_node`、轮速 odom、原始 `/rslidar_points`、TEASER、Nav2；不启动 FAST-LIO | 原始雷达点云 + 轮速 odom，低速/静止时重定位 |
+| `nav2_teaser_bringup_launch.py` | robot TF、RSAIRY 直连 FAST-LIO、odom bridge、局部障碍过滤、TEASER、VoxelLayer、RPP、RViz | FAST-LIO odom 主导航链路 |
+| `nav2_bevplace_bringup_launch.py` | 复用主链路的局部避障，再启动 BEVPlace A_all、全局 verifier 和局部跟踪 | BEVPlace/人工初值导航 |
+| `nav2_teaser_wheel_odom_bringup_launch.py` | 在主链路外加 `base_footprint -> base_link`；Nav2 使用 `/odom`；FAST-LIO 提供去畸变点云和局部避障 | 轮速 odom 导航 |
+| `nav2_teaser_raw_rslidar_wheel_odom_bringup_launch.py` | `rslidar_sdk_node`、轮速 odom、原始 `/rslidar_points`、TEASER、Nav2；不启动 FAST-LIO，默认关闭局部体素避障 | 原始点云定位兼容链路 |
 | `fastlio_teaser_localization_launch.py` | robot TF、RSAIRY 直连 FAST-LIO、odom bridge、TEASER、RViz | 不启动 Nav2，只看重定位 |
 | `fastlio_teaser_localization_jetson_launch.py` | Jetson 轻量参数包装；额外启动 `map_server` 便于 RViz 看地图 | Jetson 实车调试 |
 | `relocalization_bringup_launch.py` | robot TF、RSAIRY 直连 FAST-LIO、odom bridge、`pcd_relocalization_node`、RViz | 旧版 PCD 重定位全链路 |
@@ -99,6 +101,27 @@ FAST-LIO 点云/odom + TEASER + Nav2：
 ```bash
 ros2 launch fastlio_nav2_localization nav2_teaser_bringup_launch.py session_dir:=$SESSION
 ```
+
+主链路默认启用局部避障：
+
+```text
+/cloud_registered_imu
+  -> local_obstacle_cloud_filter_node
+  -> /fastlio_nav2/local_obstacles（只标记 0.05 m 体素）
+  -> /fastlio_nav2/local_clearing（0.10 m 体素，只做清障射线）
+  -> VoxelLayer -> InflationLayer -> Local Costmap
+  -> Regulated Pure Pursuit -> cmd_vel
+```
+
+普通 FAST-LIO odom 模式以 `base_link` 为高度零点，默认保留 `-0.14～0.56 m`；
+轮速模式以 `base_footprint` 为高度零点，默认保留离地 `0.05～0.75 m`。
+障碍标记距离为 `0.10～3.00 m`，清障射线保留到 `3.50 m`。导航专用
+`rsairy_navigation_local_avoidance.yaml` 把 FAST-LIO `blind` 从建图默认的
+`1.0 m` 降到与 RSAIRY 驱动一致的 `0.10 m`，不修改建图配置。对应的
+`rslidar_rsairy_fastlio_navigation_local_avoidance.yaml` 也只由导航主链路和
+轮速导航链路使用；原始点云兼容链路仍保持原驱动近距配置。
+
+RPP 会按曲率和膨胀代价值减速，并检查当前速度指令对应的圆弧碰撞；它在路径被完全堵住时会停车等待/触发恢复，不主动搜索左右绕行轨迹。
 
 每次导航会自动写入 `$SESSION/导航log/<启动时间>/log/`。其中的
 `fastlio_runtime_log.csv` 可分析 odom、LiDAR/IMU 时序、有效点和 FAST-LIO 配准质量；
@@ -153,6 +176,9 @@ ros2 topic echo /fastlio_nav2/teaser/status
 ros2 run tf2_ros tf2_echo map odom
 ros2 run tf2_ros tf2_echo odom base_link
 ros2 topic hz /cloud_registered_imu
+ros2 topic hz /fastlio_nav2/local_obstacles
+ros2 topic hz /fastlio_nav2/local_clearing
+ros2 topic echo /local_costmap/published_footprint --once
 ros2 topic hz /rslidar_points
 ros2 lifecycle get /map_server
 ```

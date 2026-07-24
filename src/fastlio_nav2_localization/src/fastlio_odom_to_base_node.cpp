@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <Eigen/Dense>
 
@@ -165,6 +166,19 @@ Eigen::Affine3d remap_transform(
   return converted;
 }
 
+bool is_zero_stamp(const builtin_interfaces::msg::Time & stamp)
+{
+  return stamp.sec == 0 && stamp.nanosec == 0;
+}
+
+double stamp_delta_sec(
+  const builtin_interfaces::msg::Time & newer,
+  const builtin_interfaces::msg::Time & older)
+{
+  return static_cast<double>(newer.sec) - static_cast<double>(older.sec) +
+         (static_cast<double>(newer.nanosec) - static_cast<double>(older.nanosec)) * 1e-9;
+}
+
 void remap_cloud_xyz(sensor_msgs::msg::PointCloud2 & cloud, const Eigen::Matrix3d & remap)
 {
   sensor_msgs::PointCloud2Iterator<float> iter_x(cloud, "x");
@@ -198,9 +212,9 @@ public:
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
     const bool needs_odom_output = enable_odom_input_ && (publish_tf_ || publish_odom_);
-    if (base_to_imu_source_ == "parameters" && needs_odom_output) {
-      base_t_imu_ = configured_base_to_imu();
-      has_base_t_imu_ = true;
+    if (base_to_pose_source_ == "parameters" && needs_odom_output) {
+      base_t_pose_ = configured_base_to_pose();
+      has_base_t_pose_ = true;
     }
 
     if (publish_odom_) {
@@ -222,10 +236,11 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "FAST-LIO odom bridge ready: odom_input=%s input=%s %s->%s output=%s->%s base_to_imu=%s cloud_relay=%s",
+      "FAST-LIO Nav2 adapter ready: odom_input=%s input=%s %s->%s output=%s->%s base_to_pose=%s(%s) twist=%s cloud_relay=%s",
       enable_odom_input_ ? "enabled" : "disabled",
       fastlio_odom_topic_.c_str(), fastlio_odom_frame_.c_str(), fastlio_body_frame_.c_str(),
-      odom_frame_.c_str(), base_frame_.c_str(), base_to_imu_source_.c_str(),
+      odom_frame_.c_str(), base_frame_.c_str(), base_to_pose_source_.c_str(),
+      fastlio_pose_frame_.c_str(), twist_source_.c_str(),
       republish_body_cloud_ ? output_cloud_topic_.c_str() : "disabled");
   }
 
@@ -251,7 +266,23 @@ private:
     republish_body_cloud_ = declare_parameter<bool>("republish_body_cloud", true);
     restamp_outputs_with_ros_time_ = declare_parameter<bool>("restamp_outputs_with_ros_time", true);
     strict_input_frames_ = declare_parameter<bool>("strict_input_frames", false);
+    fastlio_body_frame_aliases_ =
+      declare_parameter<std::vector<std::string>>(
+      "fastlio_body_frame_aliases", std::vector<std::string>{});
     copy_twist_ = declare_parameter<bool>("copy_twist", false);
+    // pose_difference 以已完成杆臂补偿的 odom->base_link 连续位姿计算速度，适合 Nav2。
+    // input 仅用于已确认 FAST-LIO twist 语义正确的历史配置；zero 用于纯 TF 调试。
+    twist_source_ = declare_parameter<std::string>("twist_source", "pose_difference");
+    twist_min_dt_sec_ = declare_parameter<double>("twist_min_dt_sec", 0.02);
+    twist_max_dt_sec_ = declare_parameter<double>("twist_max_dt_sec", 0.50);
+    twist_max_linear_mps_ = declare_parameter<double>("twist_max_linear_mps", 3.0);
+    twist_max_angular_radps_ = declare_parameter<double>("twist_max_angular_radps", 4.0);
+    twist_linear_stddev_mps_ = declare_parameter<double>("twist_linear_stddev_mps", 0.08);
+    twist_angular_stddev_radps_ = declare_parameter<double>("twist_angular_stddev_radps", 0.15);
+    input_stamp_is_ros_time_ = declare_parameter<bool>("input_stamp_is_ros_time", false);
+    max_input_stamp_age_sec_ = declare_parameter<double>("max_input_stamp_age_sec", 0.50);
+    reject_stale_input_odom_ = declare_parameter<bool>("reject_stale_input_odom", false);
+    max_odom_receive_gap_sec_ = declare_parameter<double>("max_odom_receive_gap_sec", 0.50);
     fastlio_input_already_ros_frame_ = declare_parameter<bool>("fastlio_input_already_ros_frame", false);
     fastlio_source_forward_axis_ = declare_parameter<std::string>("fastlio_source_forward_axis", "z");
     fastlio_source_left_axis_ = declare_parameter<std::string>("fastlio_source_left_axis", "x");
@@ -272,6 +303,18 @@ private:
     base_to_imu_roll_ = declare_parameter<double>("base_to_imu_roll", -0.0058817596);
     base_to_imu_pitch_ = declare_parameter<double>("base_to_imu_pitch", -0.0053232542);
     base_to_imu_yaw_ = declare_parameter<double>("base_to_imu_yaw", -0.0055501470);
+
+    // FAST-LIO Odometry pose 对应的实际传感器坐标系。默认 body 与 imu_link 共点；
+    // 若 child_frame_id 是 aft_mapped 等其他实体帧，必须配置其相对 base_link 的真实外参。
+    fastlio_pose_frame_ = declare_parameter<std::string>("fastlio_pose_frame", imu_frame_);
+    base_to_pose_source_ =
+      declare_parameter<std::string>("base_to_pose_source", base_to_imu_source_);
+    base_to_pose_x_ = declare_parameter<double>("base_to_pose_x", base_to_imu_x_);
+    base_to_pose_y_ = declare_parameter<double>("base_to_pose_y", base_to_imu_y_);
+    base_to_pose_z_ = declare_parameter<double>("base_to_pose_z", base_to_imu_z_);
+    base_to_pose_roll_ = declare_parameter<double>("base_to_pose_roll", base_to_imu_roll_);
+    base_to_pose_pitch_ = declare_parameter<double>("base_to_pose_pitch", base_to_imu_pitch_);
+    base_to_pose_yaw_ = declare_parameter<double>("base_to_pose_yaw", base_to_imu_yaw_);
   }
 
   void validate_parameters() const
@@ -287,11 +330,25 @@ private:
     if (base_frame_ == imu_frame_) {
       throw std::runtime_error("base_frame and imu_frame must be different");
     }
-    if (base_to_imu_source_ != "tf" && base_to_imu_source_ != "parameters") {
-      throw std::runtime_error("base_to_imu_source must be tf or parameters");
+    if (fastlio_pose_frame_.empty() ||
+      (base_to_pose_source_ != "tf" && base_to_pose_source_ != "parameters"))
+    {
+      throw std::runtime_error("fastlio_pose_frame must be set and base_to_pose_source must be tf or parameters");
     }
     if (tf_lookup_timeout_sec_ <= 0.0) {
       throw std::runtime_error("tf_lookup_timeout_sec must be positive");
+    }
+    if (twist_source_ != "pose_difference" && twist_source_ != "input" &&
+      twist_source_ != "zero")
+    {
+      throw std::runtime_error("twist_source must be pose_difference, input or zero");
+    }
+    if (twist_min_dt_sec_ <= 0.0 || twist_max_dt_sec_ <= twist_min_dt_sec_ ||
+      twist_max_linear_mps_ <= 0.0 || twist_max_angular_radps_ <= 0.0 ||
+      twist_linear_stddev_mps_ <= 0.0 || twist_angular_stddev_radps_ <= 0.0 ||
+      max_input_stamp_age_sec_ <= 0.0 || max_odom_receive_gap_sec_ <= 0.0)
+    {
+      throw std::runtime_error("invalid odom twist/timestamp parameters");
     }
     if (!enable_odom_input_ && (publish_tf_ || publish_odom_)) {
       throw std::runtime_error("enable_odom_input must be true when publish_tf or publish_odom is true");
@@ -311,11 +368,11 @@ private:
     }
   }
 
-  Eigen::Affine3d configured_base_to_imu() const
+  Eigen::Affine3d configured_base_to_pose() const
   {
     return xyz_rpy_to_affine(
-      base_to_imu_x_, base_to_imu_y_, base_to_imu_z_,
-      base_to_imu_roll_, base_to_imu_pitch_, base_to_imu_yaw_);
+      base_to_pose_x_, base_to_pose_y_, base_to_pose_z_,
+      base_to_pose_roll_, base_to_pose_pitch_, base_to_pose_yaw_);
   }
 
   Eigen::Matrix3d fastlio_to_ros_remap() const
@@ -337,26 +394,26 @@ private:
     return remap_transform(raw_pose, fastlio_to_ros_remap());
   }
 
-  bool ensure_base_to_imu()
+  bool ensure_base_to_pose()
   {
-    if (has_base_t_imu_) {
+    if (has_base_t_pose_) {
       return true;
     }
 
     try {
       const auto tf_msg = tf_buffer_->lookupTransform(
-        base_frame_, imu_frame_, tf2::TimePointZero, tf2::durationFromSec(tf_lookup_timeout_sec_));
-      base_t_imu_ = transform_to_affine(tf_msg);
-      has_base_t_imu_ = true;
+        base_frame_, fastlio_pose_frame_, tf2::TimePointZero, tf2::durationFromSec(tf_lookup_timeout_sec_));
+      base_t_pose_ = transform_to_affine(tf_msg);
+      has_base_t_pose_ = true;
       RCLCPP_INFO(
         get_logger(), "Loaded static transform %s -> %s from TF", base_frame_.c_str(),
-        imu_frame_.c_str());
+        fastlio_pose_frame_.c_str());
       return true;
     } catch (const std::exception & e) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000,
         "Waiting for static TF %s -> %s before publishing odom -> base_link: %s",
-        base_frame_.c_str(), imu_frame_.c_str(), e.what());
+        base_frame_.c_str(), fastlio_pose_frame_.c_str(), e.what());
       return false;
     }
   }
@@ -364,7 +421,11 @@ private:
   bool input_frames_are_acceptable(const nav_msgs::msg::Odometry & msg)
   {
     const bool parent_ok = msg.header.frame_id.empty() || msg.header.frame_id == fastlio_odom_frame_;
-    const bool child_ok = msg.child_frame_id.empty() || msg.child_frame_id == fastlio_body_frame_;
+    const bool child_ok = msg.child_frame_id.empty() ||
+      msg.child_frame_id == fastlio_body_frame_ ||
+      std::find(
+      fastlio_body_frame_aliases_.begin(), fastlio_body_frame_aliases_.end(),
+      msg.child_frame_id) != fastlio_body_frame_aliases_.end();
     if (parent_ok && child_ok) {
       return true;
     }
@@ -377,19 +438,152 @@ private:
     return !strict_input_frames_;
   }
 
+  void zero_twist(nav_msgs::msg::Odometry & odom) const
+  {
+    odom.twist.twist.linear.x = 0.0;
+    odom.twist.twist.linear.y = 0.0;
+    odom.twist.twist.linear.z = 0.0;
+    odom.twist.twist.angular.x = 0.0;
+    odom.twist.twist.angular.y = 0.0;
+    odom.twist.twist.angular.z = 0.0;
+  }
+
+  void set_twist_covariance(nav_msgs::msg::Odometry & odom, const bool valid) const
+  {
+    std::fill(odom.twist.covariance.begin(), odom.twist.covariance.end(), 0.0);
+    const double linear_variance = twist_linear_stddev_mps_ * twist_linear_stddev_mps_;
+    const double angular_variance = twist_angular_stddev_radps_ * twist_angular_stddev_radps_;
+    // 无效速度不是精确的零速度，使用较大的协方差让下游不要把它当成可靠测量。
+    const double invalid_multiplier = valid ? 1.0 : 100.0;
+    odom.twist.covariance[0] = linear_variance * invalid_multiplier;
+    odom.twist.covariance[7] = linear_variance * invalid_multiplier;
+    odom.twist.covariance[14] = linear_variance * invalid_multiplier;
+    odom.twist.covariance[21] = angular_variance * invalid_multiplier;
+    odom.twist.covariance[28] = angular_variance * invalid_multiplier;
+    odom.twist.covariance[35] = angular_variance * invalid_multiplier;
+  }
+
+  bool derive_pose_difference_twist(
+    const Eigen::Affine3d & odom_t_base,
+    const builtin_interfaces::msg::Time & input_stamp,
+    const std::chrono::steady_clock::time_point & receive_time,
+    nav_msgs::msg::Odometry & output)
+  {
+    bool valid = false;
+    double dt_sec = 0.0;
+    if (has_previous_pose_) {
+      if (!is_zero_stamp(input_stamp) && !is_zero_stamp(previous_input_stamp_)) {
+        // 原始时间戳即使不是系统时间，相邻帧间隔仍可安全用于速度差分。
+        dt_sec = stamp_delta_sec(input_stamp, previous_input_stamp_);
+      }
+      if (dt_sec <= 0.0) {
+        dt_sec = std::chrono::duration<double>(receive_time - previous_receive_time_).count();
+      }
+
+      if (dt_sec >= twist_min_dt_sec_ && dt_sec <= twist_max_dt_sec_) {
+        const Eigen::Vector3d delta_world =
+          odom_t_base.translation() - previous_odom_t_base_.translation();
+        // Nav2 的 Odometry twist 约定在 child_frame_id（这里是 base_link）坐标系表达。
+        const Eigen::Vector3d linear_body = odom_t_base.rotation().transpose() * delta_world / dt_sec;
+        const Eigen::Matrix3d delta_rotation =
+          previous_odom_t_base_.rotation().transpose() * odom_t_base.rotation();
+        const Eigen::AngleAxisd angle_axis(delta_rotation);
+        const Eigen::Vector3d angular_body =
+          angle_axis.axis() * angle_axis.angle() / dt_sec;
+        if (linear_body.allFinite() && angular_body.allFinite() &&
+          linear_body.norm() <= twist_max_linear_mps_ &&
+          angular_body.norm() <= twist_max_angular_radps_)
+        {
+          output.twist.twist.linear.x = linear_body.x();
+          output.twist.twist.linear.y = linear_body.y();
+          output.twist.twist.linear.z = linear_body.z();
+          output.twist.twist.angular.x = angular_body.x();
+          output.twist.twist.angular.y = angular_body.y();
+          output.twist.twist.angular.z = angular_body.z();
+          valid = true;
+        } else {
+          RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Rejecting pose-difference twist: dt=%.3f linear=%.3f angular=%.3f",
+            dt_sec, linear_body.norm(), angular_body.norm());
+        }
+      } else {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "Rejecting pose-difference twist: invalid dt=%.3f sec (allowed %.3f..%.3f)",
+          dt_sec, twist_min_dt_sec_, twist_max_dt_sec_);
+      }
+    }
+
+    previous_odom_t_base_ = odom_t_base;
+    previous_input_stamp_ = input_stamp;
+    previous_receive_time_ = receive_time;
+    has_previous_pose_ = true;
+    if (!valid) {
+      zero_twist(output);
+    }
+    set_twist_covariance(output, valid);
+    return valid;
+  }
+
+  void copy_input_twist(const nav_msgs::msg::Odometry & input, nav_msgs::msg::Odometry & output) const
+  {
+    Eigen::Vector3d linear{
+      input.twist.twist.linear.x, input.twist.twist.linear.y, input.twist.twist.linear.z};
+    Eigen::Vector3d angular{
+      input.twist.twist.angular.x, input.twist.twist.angular.y, input.twist.twist.angular.z};
+    if (!fastlio_input_already_ros_frame_) {
+      linear = fastlio_to_ros_remap() * linear;
+      angular = fastlio_to_ros_remap() * angular;
+    }
+    output.twist.twist.linear.x = linear.x();
+    output.twist.twist.linear.y = linear.y();
+    output.twist.twist.linear.z = linear.z();
+    output.twist.twist.angular.x = angular.x();
+    output.twist.twist.angular.y = angular.y();
+    output.twist.twist.angular.z = angular.z();
+    output.twist.covariance = input.twist.covariance;
+  }
+
   void odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg)
   {
+    const auto receive_time = std::chrono::steady_clock::now();
+    if (has_last_odom_receive_time_) {
+      const double gap_sec =
+        std::chrono::duration<double>(receive_time - last_odom_receive_time_).count();
+      if (gap_sec > max_odom_receive_gap_sec_) {
+        RCLCPP_WARN(
+          get_logger(), "FAST-LIO odom receive gap %.3f sec exceeds %.3f sec", gap_sec,
+          max_odom_receive_gap_sec_);
+      }
+    }
+    last_odom_receive_time_ = receive_time;
+    has_last_odom_receive_time_ = true;
+
     if (!input_frames_are_acceptable(*msg)) {
       return;
     }
-    if (!ensure_base_to_imu()) {
+    if (!ensure_base_to_pose()) {
       return;
     }
 
-    // FAST-LIO 的 body 语义对应内置 IMU；先统一到 ROS 轴，再扣掉 base_link->imu_link 外参。
-    const Eigen::Affine3d fastlio_odom_t_imu_raw = pose_to_affine(msg->pose.pose);
-    const Eigen::Affine3d odom_t_imu = fastlio_pose_to_ros(fastlio_odom_t_imu_raw);
-    const Eigen::Affine3d odom_t_base = odom_t_imu * base_t_imu_.inverse();
+    if (input_stamp_is_ros_time_ && !is_zero_stamp(msg->header.stamp)) {
+      const double age_sec = (get_clock()->now() - rclcpp::Time(msg->header.stamp)).seconds();
+      if (age_sec > max_input_stamp_age_sec_) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "FAST-LIO odom stamp age %.3f sec exceeds %.3f sec", age_sec,
+          max_input_stamp_age_sec_);
+        if (reject_stale_input_odom_) {
+          return;
+        }
+      }
+    }
+
+    // 先统一到 ROS 轴，再扣掉 base_link->FAST-LIO pose frame 外参。
+    const Eigen::Affine3d fastlio_odom_t_pose_raw = pose_to_affine(msg->pose.pose);
+    const Eigen::Affine3d odom_t_pose = fastlio_pose_to_ros(fastlio_odom_t_pose_raw);
+    const Eigen::Affine3d odom_t_base = odom_t_pose * base_t_pose_.inverse();
 
     builtin_interfaces::msg::Time output_stamp = msg->header.stamp;
     if (restamp_outputs_with_ros_time_) {
@@ -407,14 +601,16 @@ private:
       out.header.frame_id = odom_frame_;
       out.child_frame_id = base_frame_;
       out.pose.pose = affine_to_pose(odom_t_base);
-      if (!copy_twist_) {
-        out.twist.twist.linear.x = 0.0;
-        out.twist.twist.linear.y = 0.0;
-        out.twist.twist.linear.z = 0.0;
-        out.twist.twist.angular.x = 0.0;
-        out.twist.twist.angular.y = 0.0;
-        out.twist.twist.angular.z = 0.0;
-        std::fill(out.twist.covariance.begin(), out.twist.covariance.end(), 0.0);
+      // copy_twist 是旧配置兼容项；未显式指定新模式时，旧 true 等价于 input。
+      const std::string effective_twist_source =
+        copy_twist_ && twist_source_ == "pose_difference" ? "input" : twist_source_;
+      if (effective_twist_source == "pose_difference") {
+        derive_pose_difference_twist(odom_t_base, msg->header.stamp, receive_time, out);
+      } else if (effective_twist_source == "input") {
+        copy_input_twist(*msg, out);
+      } else {
+        zero_twist(out);
+        set_twist_covariance(out, false);
       }
       odom_pub_->publish(out);
     }
@@ -452,8 +648,10 @@ private:
   std::string odom_frame_;
   std::string base_frame_;
   std::string imu_frame_;
+  std::string fastlio_pose_frame_;
   std::string republished_cloud_frame_;
   std::string base_to_imu_source_;
+  std::string base_to_pose_source_;
 
   bool publish_tf_{true};
   bool publish_odom_{true};
@@ -461,7 +659,19 @@ private:
   bool republish_body_cloud_{true};
   bool restamp_outputs_with_ros_time_{true};
   bool strict_input_frames_{false};
+  std::vector<std::string> fastlio_body_frame_aliases_;
   bool copy_twist_{false};
+  std::string twist_source_{"pose_difference"};
+  double twist_min_dt_sec_{0.02};
+  double twist_max_dt_sec_{0.50};
+  double twist_max_linear_mps_{3.0};
+  double twist_max_angular_radps_{4.0};
+  double twist_linear_stddev_mps_{0.08};
+  double twist_angular_stddev_radps_{0.15};
+  bool input_stamp_is_ros_time_{false};
+  double max_input_stamp_age_sec_{0.50};
+  bool reject_stale_input_odom_{false};
+  double max_odom_receive_gap_sec_{0.50};
   bool fastlio_input_already_ros_frame_{false};
   double tf_lookup_timeout_sec_{0.05};
   std::string fastlio_source_forward_axis_{"z"};
@@ -479,9 +689,21 @@ private:
   double base_to_imu_roll_{-0.0058817596};
   double base_to_imu_pitch_{-0.0053232542};
   double base_to_imu_yaw_{-0.0055501470};
+  double base_to_pose_x_{0.37};
+  double base_to_pose_y_{0.0};
+  double base_to_pose_z_{0.29};
+  double base_to_pose_roll_{-0.0058817596};
+  double base_to_pose_pitch_{-0.0053232542};
+  double base_to_pose_yaw_{-0.0055501470};
 
-  bool has_base_t_imu_{false};
-  Eigen::Affine3d base_t_imu_{Eigen::Affine3d::Identity()};
+  bool has_base_t_pose_{false};
+  Eigen::Affine3d base_t_pose_{Eigen::Affine3d::Identity()};
+  bool has_previous_pose_{false};
+  Eigen::Affine3d previous_odom_t_base_{Eigen::Affine3d::Identity()};
+  builtin_interfaces::msg::Time previous_input_stamp_;
+  std::chrono::steady_clock::time_point previous_receive_time_{};
+  bool has_last_odom_receive_time_{false};
+  std::chrono::steady_clock::time_point last_odom_receive_time_{};
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

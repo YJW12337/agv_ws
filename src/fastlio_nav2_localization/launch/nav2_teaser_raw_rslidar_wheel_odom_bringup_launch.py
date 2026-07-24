@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -7,6 +8,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -17,14 +19,19 @@ def generate_launch_description():
     default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
     default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization_raw_rslidar.yaml")
     default_nav2_params = os.path.join(share_dir, "config", "nav2_teaser_wheel_odom_params.yaml")
+    default_nav_to_pose_bt_xml = os.path.join(
+        share_dir, "behavior_trees", "navigate_to_pose_navfn_with_controller_reset.xml"
+    )
     default_rslidar_config = os.path.join(
         fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation.yaml"
     )
+    default_navigation_log_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
     teaser_config = LaunchConfiguration("teaser_config")
     nav2_params_file = LaunchConfiguration("nav2_params_file")
+    nav_to_pose_bt_xml = LaunchConfiguration("nav_to_pose_bt_xml")
     rslidar_config = LaunchConfiguration("rslidar_config")
     raw_pointcloud_topic = LaunchConfiguration("raw_pointcloud_topic")
     map_frame = LaunchConfiguration("map_frame")
@@ -36,6 +43,9 @@ def generate_launch_description():
     rviz = LaunchConfiguration("rviz")
     start_turn_on_robot = LaunchConfiguration("start_turn_on_robot")
     turn_on_robot_output = LaunchConfiguration("turn_on_robot_output")
+    control_diagnostics_enabled = LaunchConfiguration("control_diagnostics_enabled")
+    control_diagnostics_path = LaunchConfiguration("control_diagnostics_path")
+    navigation_log_name = LaunchConfiguration("navigation_log_name")
     robot_cmd_vel_topic = LaunchConfiguration("robot_cmd_vel_topic")
     start_rslidar = LaunchConfiguration("start_rslidar")
     start_fastlio = LaunchConfiguration("start_fastlio")
@@ -78,6 +88,11 @@ def generate_launch_description():
             default_value=default_nav2_params,
             description="轮速 odom 专用 Nav2 参数文件，默认读取 /odom 和 base_footprint。",
         ),
+        DeclareLaunchArgument(
+            "nav_to_pose_bt_xml",
+            default_value=default_nav_to_pose_bt_xml,
+            description="与 GridBased Navfn 参数匹配的定点导航行为树。",
+        ),
         DeclareLaunchArgument("rslidar_config", default_value=default_rslidar_config),
         DeclareLaunchArgument("raw_pointcloud_topic", default_value="/rslidar_points"),
         DeclareLaunchArgument("map_frame", default_value="map"),
@@ -96,6 +111,23 @@ def generate_launch_description():
             "turn_on_robot_output",
             default_value="log",
             description="turn_on_robot 日志输出位置；调试 CAN 打开失败时可设为 screen。",
+        ),
+        DeclareLaunchArgument(
+            "navigation_log_name",
+            default_value=default_navigation_log_name,
+            description="当前地图下本轮导航日志的时间目录名。",
+        ),
+        DeclareLaunchArgument(
+            "control_diagnostics_enabled",
+            default_value="true",
+            description="逐帧记录 cmd_vel、占空比目标/输出和电机 ERPM 反馈。",
+        ),
+        DeclareLaunchArgument(
+            "control_diagnostics_path",
+            default_value=PathJoinSubstitution(
+                [session_dir, "导航log", navigation_log_name, "turn_on_robot_control.csv"]
+            ),
+            description="底盘占空比控制诊断 CSV 路径。",
         ),
         DeclareLaunchArgument(
             "robot_cmd_vel_topic",
@@ -135,6 +167,17 @@ def generate_launch_description():
             executable="turn_on_robot",
             name="serial_can_bridge_node",
             output=turn_on_robot_output,
+            parameters=[
+                {
+                    "control_diagnostics_enabled": ParameterValue(
+                        control_diagnostics_enabled, value_type=bool
+                    ),
+                    "control_diagnostics_path": ParameterValue(
+                        control_diagnostics_path, value_type=str
+                    ),
+                    "control_diagnostics_flush_each_row": True,
+                }
+            ],
             remappings=[
                 ("cmd_vel", robot_cmd_vel_topic),
                 ("odom", "/odom"),
@@ -190,6 +233,7 @@ def generate_launch_description():
                 "session_dir": session_dir,
                 "map": map_yaml,
                 "nav2_params_file": nav2_params_file,
+                "nav_to_pose_bt_xml": nav_to_pose_bt_xml,
                 "teaser_config": teaser_config,
                 "rslidar_config": rslidar_config,
                 "pointcloud_topic": raw_pointcloud_topic,
@@ -205,9 +249,12 @@ def generate_launch_description():
                 "source_already_ros_frame": "true",
                 "start_teaser": start_teaser,
                 "start_nav2": start_nav2,
+                # 原始点云没有 FAST-LIO 去畸变和 ROS 轴转换，不能误接局部避障过滤链路。
+                "start_local_obstacle_filter": "false",
                 "log_level": log_level,
                 "aux_output": aux_output,
                 "teaser_output": teaser_output,
+                "navigation_log_name": navigation_log_name,
             }.items(),
         ),
     ])

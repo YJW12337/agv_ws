@@ -176,6 +176,11 @@ elevation_nav2_static_map.pgm
 
 如果希望保留所有黄色不确定物体，只需把第 9 步的 `input_pcd` 改为 `cleaned_corrected_map.pcd`。如果没有运行第 8 步，可将 `input_pcd` 设为空字符串，让节点按 `poses_optimized.txt + keyframes/*.pcd` 重建输入，但这不会使用动态清理的概率辅助证据。
 
+
+
+
+
+
 ## 7. 一次性命令顺序
 
 ```text

@@ -5,8 +5,9 @@ from datetime import datetime
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, RegisterEventHandler
 from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -23,16 +24,47 @@ def generate_launch_description():
     local_tracking_config = LaunchConfiguration("local_tracking_config")
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
+    nav2_params_file = LaunchConfiguration("nav2_params_file")
+    lattice_filepath = LaunchConfiguration("lattice_filepath")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
     bevplace_python = LaunchConfiguration("bevplace_python")
     checkpoint = LaunchConfiguration("checkpoint")
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_nav2 = LaunchConfiguration("start_nav2")
+    nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
+    nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
+    nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
     # 内层 nav2_teaser bringup 使用 rviz 参数关闭自身 RViz；这里必须使用独立参数，避免被内层覆盖。
     bevplace_rviz = LaunchConfiguration("bevplace_rviz")
     rviz_config = LaunchConfiguration("rviz_config")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
+
+    nav2_lifecycle_gate = Node(
+        package="fastlio_nav2_localization",
+        executable="wait_for_nav2_lifecycle_ready_node.py",
+        name="wait_for_nav2_lifecycle_ready",
+        output="screen",
+        condition=IfCondition(bevplace_rviz),
+    )
+    bevplace_rviz_action = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="fastlio_nav2_bevplace_nav2_rviz",
+        arguments=["-d", rviz_config],
+        output="screen",
+        additional_env={
+            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+            "LIBGL_ALWAYS_SOFTWARE": "0",
+            "OGRE_RTT_MODE": "FBO",
+        },
+        condition=IfCondition(bevplace_rviz),
+    )
+
+    def start_rviz_after_nav2(event, _context):
+        if event.returncode == 0:
+            return [LogInfo(msg="Nav2 已全部 active，启动 BEVPlace RViz，现可安全发送 Goal。"), bevplace_rviz_action]
+        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active，BEVPlace RViz Goal 未开放。")]
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -44,6 +76,24 @@ def generate_launch_description():
             "map",
             default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
             description="Nav2 静态地图 YAML。",
+        ),
+        DeclareLaunchArgument(
+            "nav2_params_file",
+            default_value=os.path.join(share_dir, "config", "nav2_smac_lattice_diff_params.yaml"),
+            description="Nav2 参数文件；默认使用差速 Smac Lattice，可显式指定 nav2_teaser_params.yaml 回退 Navfn。",
+        ),
+        DeclareLaunchArgument(
+            "lattice_filepath",
+            default_value=os.path.join(
+                share_dir,
+                "config",
+                "lattice",
+                "5cm_resolution",
+                "0.5m_turning_radius",
+                "diff",
+                "output.json",
+            ),
+            description="随定位包安装的差速 Smac Lattice 运动原语。",
         ),
         DeclareLaunchArgument(
             "config",
@@ -68,6 +118,13 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument("start_nav2", default_value="true"),
+        DeclareLaunchArgument(
+            "nav2_tf_wait_timeout_sec",
+            default_value="60.0",
+            description="等待 map/odom->base_link 完整 TF 链稳定后再启动 Nav2 navigation。",
+        ),
+        DeclareLaunchArgument("nav2_tf_stable_samples", default_value="5"),
+        DeclareLaunchArgument("nav2_tf_max_age_sec", default_value="0.3"),
         DeclareLaunchArgument(
             "start_local_tracking",
             default_value="true",
@@ -94,10 +151,15 @@ def generate_launch_description():
             launch_arguments={
                 "session_dir": session_dir,
                 "map": map_yaml,
+                "nav2_params_file": nav2_params_file,
+                "lattice_filepath": lattice_filepath,
                 "pointcloud_topic": pointcloud_topic,
                 "start_fastlio": start_fastlio,
                 "start_teaser": "false",
                 "start_nav2": start_nav2,
+                "nav2_tf_wait_timeout_sec": nav2_tf_wait_timeout_sec,
+                "nav2_tf_stable_samples": nav2_tf_stable_samples,
+                "nav2_tf_max_age_sec": nav2_tf_max_age_sec,
                 "rviz": "false",
                 "navigation_log_name": navigation_log_name,
             }.items(),
@@ -172,17 +234,11 @@ def generate_launch_description():
             ],
             condition=IfCondition(start_local_tracking),
         ),
-        Node(
-            package="rviz2",
-            executable="rviz2",
-            name="fastlio_nav2_bevplace_nav2_rviz",
-            arguments=["-d", rviz_config],
-            output="screen",
-            additional_env={
-                "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-                "LIBGL_ALWAYS_SOFTWARE": "0",
-                "OGRE_RTT_MODE": "FBO",
-            },
-            condition=IfCondition(bevplace_rviz),
+        nav2_lifecycle_gate,
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=nav2_lifecycle_gate,
+                on_exit=start_rviz_after_nav2,
+            )
         ),
     ])

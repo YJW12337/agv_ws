@@ -3,12 +3,21 @@ from datetime import datetime
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    IncludeLaunchDescription,
+    LogInfo,
+    RegisterEventHandler,
+    SetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from nav2_common.launch import RewrittenYaml
 
 
 def generate_launch_description():
@@ -20,15 +29,33 @@ def generate_launch_description():
 
     default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
     default_odom_bridge_config = os.path.join(share_dir, "config", "fastlio_odom_bridge.yaml")
+    default_local_obstacle_filter_config = os.path.join(
+        share_dir, "config", "local_obstacle_cloud_filter.yaml"
+    )
     default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml")
-    default_nav2_params = os.path.join(share_dir, "config", "nav2_teaser_params.yaml")
+    # 默认使用差速小车的 Smac Lattice；保留 nav2_teaser_params.yaml 供需要 Navfn 回退时显式指定。
+    default_nav2_params = os.path.join(share_dir, "config", "nav2_smac_lattice_diff_params.yaml")
+    default_lattice_filepath = os.path.join(
+        share_dir,
+        "config",
+        "lattice",
+        "5cm_resolution",
+        "0.5m_turning_radius",
+        "diff",
+        "output.json",
+    )
+    default_nav_to_pose_bt_xml = os.path.join(
+        share_dir, "behavior_trees", "navigate_to_pose_lattice_with_controller_reset.xml"
+    )
     default_rviz_config = os.path.join(share_dir, "rviz", "fastlio_nav2_teaser_nav2.rviz")
     default_robot_launch = os.path.join(robot_share, "launch", "robot_state_publisher_launch.py")
     default_fastlio_launch = os.path.join(fast_lio_share, "launch", "rsairy_mapping.launch.py")
     default_rslidar_config = os.path.join(
-        fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation.yaml"
+        fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation_local_avoidance.yaml"
     )
-    default_fastlio_config = os.path.join(fast_lio_share, "config", "rsairy.yaml")
+    default_fastlio_config = os.path.join(
+        fast_lio_share, "config", "rsairy_navigation_local_avoidance.yaml"
+    )
     default_runtime_logger_config = os.path.join(
         backend_share, "config", "fastlio_runtime_logger_rsairy.yaml"
     )
@@ -38,7 +65,10 @@ def generate_launch_description():
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
     nav2_params_file = LaunchConfiguration("nav2_params_file")
+    lattice_filepath = LaunchConfiguration("lattice_filepath")
+    nav_to_pose_bt_xml = LaunchConfiguration("nav_to_pose_bt_xml")
     odom_bridge_config = LaunchConfiguration("odom_bridge_config")
+    local_obstacle_filter_config = LaunchConfiguration("local_obstacle_filter_config")
     teaser_config = LaunchConfiguration("teaser_config")
     robot_launch = LaunchConfiguration("robot_launch")
     fastlio_launch = LaunchConfiguration("fastlio_launch")
@@ -72,12 +102,102 @@ def generate_launch_description():
     odom_bridge_output_odom_topic = LaunchConfiguration("odom_bridge_output_odom_topic")
     start_teaser = LaunchConfiguration("start_teaser")
     start_nav2 = LaunchConfiguration("start_nav2")
+    start_local_obstacle_filter = LaunchConfiguration("start_local_obstacle_filter")
+    local_obstacle_input_topic = LaunchConfiguration("local_obstacle_input_topic")
+    local_obstacle_height_reference_frame = LaunchConfiguration(
+        "local_obstacle_height_reference_frame"
+    )
+    local_obstacle_min_height = LaunchConfiguration("local_obstacle_min_height")
+    local_obstacle_max_height = LaunchConfiguration("local_obstacle_max_height")
+    nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
+    nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
+    nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     enable_fastlio_runtime_logger = LaunchConfiguration("enable_fastlio_runtime_logger")
     runtime_logger_config = LaunchConfiguration("runtime_logger_config")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
     navigation_log_dir = PathJoinSubstitution([session_dir, "导航log", navigation_log_name])
 
     remappings = [("/tf", "tf"), ("/tf_static", "tf_static")]
+
+    # 运行时按 package share 解析运动原语，避免依赖 /opt/ros 或具体工作空间路径。
+    configured_nav2_params = RewrittenYaml(
+        source_file=nav2_params_file,
+        param_rewrites={
+            "lattice_filepath": lattice_filepath,
+            "default_nav_to_pose_bt_xml": nav_to_pose_bt_xml,
+        },
+        convert_types=True,
+    )
+
+    nav2_navigation_action = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(nav2_navigation_launch),
+        launch_arguments={
+            "namespace": "",
+            "use_sim_time": use_sim_time,
+            "autostart": autostart,
+            "params_file": configured_nav2_params,
+            "use_composition": "False",
+            "use_respawn": use_respawn,
+            "container_name": "nav2_container",
+            "log_level": log_level,
+        }.items(),
+        condition=IfCondition(start_nav2),
+    )
+    nav2_tf_gate = Node(
+        package="fastlio_nav2_localization",
+        executable="wait_for_tf_ready_node.py",
+        name="wait_for_nav2_tf_ready",
+        output="screen",
+        parameters=[
+            {
+                "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                "global_frame": map_frame,
+                "parent_frame": odom_frame,
+                "child_frame": base_frame,
+                "timeout_sec": ParameterValue(nav2_tf_wait_timeout_sec, value_type=float),
+                "stable_samples": ParameterValue(nav2_tf_stable_samples, value_type=int),
+                "max_age_sec": ParameterValue(nav2_tf_max_age_sec, value_type=float),
+                "required_file": lattice_filepath,
+            }
+        ],
+        remappings=remappings,
+        condition=IfCondition(start_nav2),
+    )
+    nav2_lifecycle_gate = Node(
+        package="fastlio_nav2_localization",
+        executable="wait_for_nav2_lifecycle_ready_node.py",
+        name="wait_for_nav2_lifecycle_ready",
+        output="screen",
+        parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}],
+        condition=IfCondition(start_nav2),
+    )
+    nav2_rviz = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="fastlio_nav2_teaser_nav2_rviz",
+        arguments=["-d", rviz_config],
+        output=aux_output,
+        additional_env={
+            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+            "LIBGL_ALWAYS_SOFTWARE": "0",
+            "OGRE_RTT_MODE": "FBO",
+        },
+        condition=IfCondition(rviz),
+    )
+
+    def start_navigation_after_tf(event, _context):
+        if event.returncode == 0:
+            return [
+                LogInfo(msg="map/odom -> base TF 链已稳定，开始启动 Nav2 navigation。"),
+                nav2_navigation_action,
+                nav2_lifecycle_gate,
+            ]
+        return [LogInfo(msg="[ERROR] 导航前置检查失败，已阻止 Nav2 navigation 启动；请检查 TF 和 lattice 文件。")]
+
+    def start_rviz_after_nav2(event, _context):
+        if event.returncode == 0:
+            return [LogInfo(msg="Nav2 已全部 active，启动 RViz，现可安全发送 Goal。"), nav2_rviz]
+        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active，RViz Goal 未开放。")]
 
     return LaunchDescription([
         SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"),
@@ -95,12 +215,27 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "nav2_params_file",
             default_value=default_nav2_params,
-            description="不启动 AMCL、由 TEASER 发布 map->odom 的 Nav2 参数文件。",
+            description="不启动 AMCL、由 TEASER 发布 map->odom 的 Nav2 参数文件；默认使用差速 Smac Lattice。",
+        ),
+        DeclareLaunchArgument(
+            "lattice_filepath",
+            default_value=default_lattice_filepath,
+            description="Smac Lattice 差速运动原语；默认从 fastlio_nav2_localization 的 package share 解析。",
+        ),
+        DeclareLaunchArgument(
+            "nav_to_pose_bt_xml",
+            default_value=default_nav_to_pose_bt_xml,
+            description="默认差速 Smac Lattice 定点导航行为树；其中 planner_id 固定为 Lattice。",
         ),
         DeclareLaunchArgument(
             "odom_bridge_config",
             default_value=default_odom_bridge_config,
             description="FAST-LIO odom -> base_link 桥接参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "local_obstacle_filter_config",
+            default_value=default_local_obstacle_filter_config,
+            description="去畸变点云高度/距离/体素过滤参数文件。",
         ),
         DeclareLaunchArgument(
             "teaser_config",
@@ -167,6 +302,38 @@ def generate_launch_description():
         DeclareLaunchArgument("odom_bridge_output_odom_topic", default_value="/fastlio_nav2/odom"),
         DeclareLaunchArgument("start_teaser", default_value="true", description="启动 TEASER++/GICP 定位后端。"),
         DeclareLaunchArgument("start_nav2", default_value="true", description="启动 Nav2 map_server 和 navigation，不启动 AMCL。"),
+        DeclareLaunchArgument(
+            "start_local_obstacle_filter",
+            default_value="true",
+            description="启动去畸变点云到 VoxelLayer 的障碍/清障双点云过滤。",
+        ),
+        DeclareLaunchArgument(
+            "local_obstacle_input_topic",
+            default_value="/cloud_registered_imu",
+            description="局部避障输入，应使用 FAST-LIO 去畸变并完成 ROS 轴转换的点云。",
+        ),
+        DeclareLaunchArgument(
+            "local_obstacle_height_reference_frame",
+            default_value="base_link",
+            description="高度裁剪参考帧；轮速模式覆盖为 base_footprint。",
+        ),
+        DeclareLaunchArgument("local_obstacle_min_height", default_value="-0.14"),
+        DeclareLaunchArgument("local_obstacle_max_height", default_value="0.56"),
+        DeclareLaunchArgument(
+            "nav2_tf_wait_timeout_sec",
+            default_value="60.0",
+            description="等待 map/odom->base 完整 TF 链的最长时间；超时后不启动 Nav2 navigation。",
+        ),
+        DeclareLaunchArgument(
+            "nav2_tf_stable_samples",
+            default_value="5",
+            description="TF 连续有效多少次后才启动 Nav2，避免刚出现一帧就触发生命周期竞争。",
+        ),
+        DeclareLaunchArgument(
+            "nav2_tf_max_age_sec",
+            default_value="0.3",
+            description="启动门控允许的最大动态 TF age，与 local costmap transform_tolerance 对齐。",
+        ),
         DeclareLaunchArgument(
             "enable_fastlio_runtime_logger",
             default_value="true",
@@ -275,6 +442,27 @@ def generate_launch_description():
         ),
         Node(
             package="fastlio_nav2_localization",
+            executable="local_obstacle_cloud_filter_node",
+            name="local_obstacle_cloud_filter_node",
+            output=aux_output,
+            parameters=[
+                local_obstacle_filter_config,
+                {
+                    "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                    "input_topic": local_obstacle_input_topic,
+                    "height_reference_frame": local_obstacle_height_reference_frame,
+                    "min_obstacle_height": ParameterValue(
+                        local_obstacle_min_height, value_type=float
+                    ),
+                    "max_obstacle_height": ParameterValue(
+                        local_obstacle_max_height, value_type=float
+                    ),
+                },
+            ],
+            condition=IfCondition(start_local_obstacle_filter),
+        ),
+        Node(
+            package="fastlio_nav2_localization",
             executable="teaser_feature_relocalization_node",
             name="teaser_feature_relocalization_node",
             output=teaser_output,
@@ -327,31 +515,17 @@ def generate_launch_description():
             arguments=["--ros-args", "--log-level", log_level],
             condition=IfCondition(start_nav2),
         ),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(nav2_navigation_launch),
-            launch_arguments={
-                "namespace": "",
-                "use_sim_time": use_sim_time,
-                "autostart": autostart,
-                "params_file": nav2_params_file,
-                "use_composition": "False",
-                "use_respawn": use_respawn,
-                "container_name": "nav2_container",
-                "log_level": log_level,
-            }.items(),
-            condition=IfCondition(start_nav2),
+        nav2_tf_gate,
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=nav2_tf_gate,
+                on_exit=start_navigation_after_tf,
+            )
         ),
-        Node(
-            package="rviz2",
-            executable="rviz2",
-            name="fastlio_nav2_teaser_nav2_rviz",
-            arguments=["-d", rviz_config],
-            output=aux_output,
-            additional_env={
-                "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-                "LIBGL_ALWAYS_SOFTWARE": "0",
-                "OGRE_RTT_MODE": "FBO",
-            },
-            condition=IfCondition(rviz),
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=nav2_lifecycle_gate,
+                on_exit=start_rviz_after_nav2,
+            )
         ),
     ])

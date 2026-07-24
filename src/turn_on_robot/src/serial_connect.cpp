@@ -1,8 +1,15 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <mutex>
 #include <termios.h>
 #include <unistd.h>
 #include <string>
@@ -73,8 +80,22 @@ float current_left_duty = 0.0f;
 float current_right_duty = 0.0f;
 const float MAX_DUTY = 1000.0f;   // 占空比上限（绝大多数电机是 1000）
 const float MIN_DUTY = -1000.0f;
+const float DUTY_GAIN = 750.0f;
 // 在全局区添加（放在宏定义附近即可）
 const float turn_scale = 0.4f;  // 自行微调：0.2 ~ 0.6 效果最佳
+
+// CAN 接收线程与 ROS 回调线程之间通过原子量传递最新电机反馈。
+std::atomic<int32_t> latest_left_erpm{0};
+std::atomic<int32_t> latest_right_erpm{0};
+std::atomic<int64_t> latest_left_erpm_stamp_ns{0};
+std::atomic<int64_t> latest_right_erpm_stamp_ns{0};
+
+// 每个 cmd_vel 回调写一行，供离线标定 GAIN、turn_scale 和左右电机一致性。
+std::ofstream control_diagnostics_file;
+std::mutex control_diagnostics_mutex;
+uint64_t control_diagnostics_sequence = 0;
+bool control_diagnostics_enabled = true;
+bool control_diagnostics_flush_each_row = true;
 
 
 // 发送数据结构体
@@ -116,6 +137,102 @@ float Erpm_To_Linear_Speed(const int32_t erpm)
   const float wheel_rpm =
     static_cast<float>(erpm) / static_cast<float>(Motor_Pole_Pair * Motor_Gear_Ratio);
   return wheel_rpm * (PI * Wheel_Diameter) / 60.0f;
+}
+
+std::string Default_Control_Diagnostics_Path()
+{
+  const char * ros_log_dir = std::getenv("ROS_LOG_DIR");
+  std::filesystem::path output_dir;
+  if (ros_log_dir != nullptr && std::strlen(ros_log_dir) > 0) {
+    output_dir = ros_log_dir;
+  } else {
+    const char * user_home = std::getenv("HOME");
+    output_dir =
+      (user_home != nullptr && std::strlen(user_home) > 0) ?
+      std::filesystem::path(user_home) / ".ros" : std::filesystem::path("/tmp");
+  }
+
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  return (output_dir / ("turn_on_robot_control_" + std::to_string(now_ms) + ".csv")).string();
+}
+
+bool Open_Control_Diagnostics(const std::string & configured_path)
+{
+  if (!control_diagnostics_enabled) {
+    return true;
+  }
+
+  const std::filesystem::path output_path =
+    configured_path.empty() ? Default_Control_Diagnostics_Path() : configured_path;
+  std::error_code error;
+  if (!output_path.parent_path().empty()) {
+    std::filesystem::create_directories(output_path.parent_path(), error);
+    if (error) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("turn_on_robot"), "创建控制诊断目录失败: %s",
+        error.message().c_str());
+      return false;
+    }
+  }
+
+  control_diagnostics_file.open(output_path, std::ios::out | std::ios::trunc);
+  if (!control_diagnostics_file.is_open()) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("turn_on_robot"), "无法创建控制诊断日志: %s",
+      output_path.string().c_str());
+    return false;
+  }
+  control_diagnostics_file <<
+    "sequence,ros_time_sec,cmd_linear_x,cmd_angular_z,"
+    "target_left_duty,target_right_duty,smoothed_left_duty,smoothed_right_duty,"
+    "actual_left_erpm,actual_right_erpm,actual_left_mps,actual_right_mps,"
+    "actual_vx,actual_wz,left_feedback_age_sec,right_feedback_age_sec,"
+    "duty_gain,turn_scale\n";
+  control_diagnostics_file.flush();
+  RCLCPP_INFO(
+    rclcpp::get_logger("turn_on_robot"), "控制诊断日志: %s",
+    output_path.string().c_str());
+  return true;
+}
+
+void Write_Control_Diagnostics(
+  const geometry_msgs::msg::Twist & command,
+  const float target_left_duty, const float target_right_duty)
+{
+  if (!control_diagnostics_enabled || !control_diagnostics_file.is_open()) {
+    return;
+  }
+
+  const int32_t left_erpm_feedback = latest_left_erpm.load(std::memory_order_relaxed);
+  const int32_t right_erpm_feedback = latest_right_erpm.load(std::memory_order_relaxed);
+  const float left_mps = Erpm_To_Linear_Speed(left_erpm_feedback);
+  const float right_mps = Erpm_To_Linear_Speed(right_erpm_feedback);
+  const float actual_vx = (left_mps + right_mps) / 2.0f;
+  const float actual_wz = (left_mps - right_mps) / Wheel_distance;
+  const int64_t ros_time_ns = rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds();
+  const double ros_time_sec = static_cast<double>(ros_time_ns) * 1.0e-9;
+  const int64_t left_stamp_ns = latest_left_erpm_stamp_ns.load(std::memory_order_relaxed);
+  const int64_t right_stamp_ns = latest_right_erpm_stamp_ns.load(std::memory_order_relaxed);
+  const double left_feedback_age_sec = left_stamp_ns > 0 ?
+    static_cast<double>(ros_time_ns - left_stamp_ns) * 1.0e-9 : -1.0;
+  const double right_feedback_age_sec = right_stamp_ns > 0 ?
+    static_cast<double>(ros_time_ns - right_stamp_ns) * 1.0e-9 : -1.0;
+
+  std::lock_guard<std::mutex> lock(control_diagnostics_mutex);
+  control_diagnostics_file << std::fixed << std::setprecision(9)
+                           << control_diagnostics_sequence++ << ',' << ros_time_sec << ','
+                           << command.linear.x << ',' << command.angular.z << ','
+                           << target_left_duty << ',' << target_right_duty << ','
+                           << current_left_duty << ',' << current_right_duty << ','
+                           << left_erpm_feedback << ',' << right_erpm_feedback << ','
+                           << left_mps << ',' << right_mps << ','
+                           << actual_vx << ',' << actual_wz << ','
+                           << left_feedback_age_sec << ',' << right_feedback_age_sec << ','
+                           << DUTY_GAIN << ',' << turn_scale << '\n';
+  if (control_diagnostics_flush_each_row) {
+    control_diagnostics_file.flush();
+  }
 }
 
 // 校验函数（已删除无用参数）
@@ -280,10 +397,8 @@ void Cmd_Vel_To_Duty(float *target_left_duty, float *target_right_duty, const ge
     float left_vel  = vx + delta;
     float right_vel = vx - delta;
     // 速度 → 占空比增益（调这个改变动力）
-    const float GAIN = 750.0f;  
-
-    *target_left_duty  = left_vel  * GAIN;
-    *target_right_duty = right_vel * GAIN;
+    *target_left_duty  = left_vel  * DUTY_GAIN;
+    *target_right_duty = right_vel * DUTY_GAIN;
 
     // 限幅
     *target_left_duty  = std::clamp(*target_left_duty, MIN_DUTY, MAX_DUTY);
@@ -442,6 +557,8 @@ void Cmd_Vel_Callback_duty(const geometry_msgs::msg::Twist::SharedPtr twist_aux)
     can_send_by_id(can_fd, CAN_ID_MOTOR1, Send_Data_Motor1.tx, 8);
     can_send_by_id(can_fd, CAN_ID_MOTOR2, Send_Data_Motor2.tx, 8);
 
+    Write_Control_Diagnostics(*twist_aux, target_left_duty, target_right_duty);
+
     // 高频控制日志会刷屏，调试占空比模式时再临时打开。
     // RCLCPP_INFO(rclcpp::get_logger("can"), 
     //             "占空比: L=%.0f  R=%.0f", 
@@ -512,6 +629,10 @@ void Parse_IMU(uint8_t* buf)
 void publish_odom_from_can()
 {
     // 计算底盘速度
+    const int32_t left_erpm_feedback = latest_left_erpm.load(std::memory_order_relaxed);
+    const int32_t right_erpm_feedback = latest_right_erpm.load(std::memory_order_relaxed);
+    car.Motor1_Linear_Speed = Erpm_To_Linear_Speed(left_erpm_feedback);
+    car.Motor2_Linear_Speed = Erpm_To_Linear_Speed(right_erpm_feedback);
     car.linear_x = (car.Motor1_Linear_Speed + car.Motor2_Linear_Speed) / 2.0f;
     car.angular_z = (car.Motor1_Linear_Speed - car.Motor2_Linear_Speed) / Wheel_distance;
 
@@ -629,7 +750,9 @@ void can_receive_func()
         if (frame.can_id == CAN_ID_FROM_MOTOR1 && receive_mode == 0x01)
         {
             const int32_t motor_erpm = Decode_Motor_Erpm(frame);
-            car.Motor1_Linear_Speed = Erpm_To_Linear_Speed(motor_erpm);
+            latest_left_erpm.store(motor_erpm, std::memory_order_relaxed);
+            latest_left_erpm_stamp_ns.store(
+              rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds(), std::memory_order_relaxed);
             // 高频 CAN 回传日志会刷屏，调试电机反馈时再临时打开。
             // RCLCPP_INFO(
             //     rclcpp::get_logger("can_rx"),
@@ -639,7 +762,9 @@ void can_receive_func()
         else if (frame.can_id == CAN_ID_FROM_MOTOR2 && receive_mode == 0x01)
         {
             const int32_t motor_erpm = Decode_Motor_Erpm(frame);
-            car.Motor2_Linear_Speed = Erpm_To_Linear_Speed(motor_erpm);
+            latest_right_erpm.store(motor_erpm, std::memory_order_relaxed);
+            latest_right_erpm_stamp_ns.store(
+              rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds(), std::memory_order_relaxed);
             // 高频 CAN 回传日志会刷屏，调试电机反馈时再临时打开。
             // RCLCPP_INFO(
             //     rclcpp::get_logger("can_rx"),
@@ -658,6 +783,17 @@ int main(int argc, char *argv[])
 {
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("serial_can_bridge_node");
+
+  control_diagnostics_enabled = node->declare_parameter<bool>(
+    "control_diagnostics_enabled", true);
+  control_diagnostics_flush_each_row = node->declare_parameter<bool>(
+    "control_diagnostics_flush_each_row", true);
+  const std::string control_diagnostics_path = node->declare_parameter<std::string>(
+    "control_diagnostics_path", "");
+  if (!Open_Control_Diagnostics(control_diagnostics_path)) {
+    // 记录失败不阻止底盘控制，但明确关闭写入，避免每帧重复报错。
+    control_diagnostics_enabled = false;
+  }
 
   // 发布 odom 和 imu（保留串口接收功能）
   odom_pub = node->create_publisher<nav_msgs::msg::Odometry>("odom", 10);
@@ -709,6 +845,13 @@ int main(int argc, char *argv[])
   rclcpp::spin(node);
 
   // 退出时关闭
+  {
+    std::lock_guard<std::mutex> lock(control_diagnostics_mutex);
+    if (control_diagnostics_file.is_open()) {
+      control_diagnostics_file.flush();
+      control_diagnostics_file.close();
+    }
+  }
   close(can_fd);
   close(stm32_serial_fd);
   rclcpp::shutdown();

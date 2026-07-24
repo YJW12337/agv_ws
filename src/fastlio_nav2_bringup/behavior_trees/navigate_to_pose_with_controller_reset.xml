@@ -12,7 +12,8 @@
       <PipelineSequence name="NavigateWithReplanning">
         <RateController hz="1.0">
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            <!-- 默认 Nav2 参数使用 SmacPlannerLattice，规划器 ID 必须与 planner_plugins 中的 Lattice 一致。 -->
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="Lattice"/>
             <ClearEntireCostmap
               name="ClearGlobalCostmap-Context"
               service_name="global_costmap/clear_entirely_global_costmap"/>

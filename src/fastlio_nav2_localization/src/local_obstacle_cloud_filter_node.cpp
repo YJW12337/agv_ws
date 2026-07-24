@@ -1,0 +1,333 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include <Eigen/Dense>
+
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/header.hpp>
+#include <tf2/time.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+
+namespace
+{
+
+struct PointXYZ
+{
+  float x{0.0F};
+  float y{0.0F};
+  float z{0.0F};
+};
+
+struct VoxelKey
+{
+  int64_t x{0};
+  int64_t y{0};
+  int64_t z{0};
+
+  bool operator==(const VoxelKey & other) const
+  {
+    return x == other.x && y == other.y && z == other.z;
+  }
+};
+
+struct VoxelKeyHash
+{
+  size_t operator()(const VoxelKey & key) const
+  {
+    // 三个大质数用于降低规则点云落入相同哈希桶的概率。
+    const auto hx = std::hash<int64_t>{}(key.x * 73856093LL);
+    const auto hy = std::hash<int64_t>{}(key.y * 19349663LL);
+    const auto hz = std::hash<int64_t>{}(key.z * 83492791LL);
+    return hx ^ (hy << 1U) ^ (hz << 2U);
+  }
+};
+
+Eigen::Affine3d transform_to_affine(const geometry_msgs::msg::TransformStamped & msg)
+{
+  Eigen::Affine3d transform = Eigen::Affine3d::Identity();
+  transform.translation() = Eigen::Vector3d(
+    msg.transform.translation.x,
+    msg.transform.translation.y,
+    msg.transform.translation.z);
+  Eigen::Quaterniond quaternion(
+    msg.transform.rotation.w,
+    msg.transform.rotation.x,
+    msg.transform.rotation.y,
+    msg.transform.rotation.z);
+  if (!std::isfinite(quaternion.norm()) || quaternion.norm() < 1e-9) {
+    quaternion = Eigen::Quaterniond::Identity();
+  } else {
+    quaternion.normalize();
+  }
+  transform.linear() = quaternion.toRotationMatrix();
+  return transform;
+}
+
+VoxelKey make_voxel_key(const Eigen::Vector3d & point, const double voxel_size)
+{
+  return VoxelKey{
+    static_cast<int64_t>(std::floor(point.x() / voxel_size)),
+    static_cast<int64_t>(std::floor(point.y() / voxel_size)),
+    static_cast<int64_t>(std::floor(point.z() / voxel_size))};
+}
+
+}  // namespace
+
+class LocalObstacleCloudFilterNode final : public rclcpp::Node
+{
+public:
+  LocalObstacleCloudFilterNode()
+  : Node("local_obstacle_cloud_filter_node")
+  {
+    input_topic_ = declare_parameter<std::string>("input_topic", "/cloud_registered_imu");
+    obstacle_topic_ =
+      declare_parameter<std::string>("obstacle_topic", "/fastlio_nav2/local_obstacles");
+    clearing_topic_ =
+      declare_parameter<std::string>("clearing_topic", "/fastlio_nav2/local_clearing");
+    height_reference_frame_ =
+      declare_parameter<std::string>("height_reference_frame", "base_link");
+
+    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", -0.14);
+    max_obstacle_height_ = declare_parameter<double>("max_obstacle_height", 0.56);
+    obstacle_min_range_ = declare_parameter<double>("obstacle_min_range", 0.50);
+    obstacle_max_range_ = declare_parameter<double>("obstacle_max_range", 3.00);
+    raytrace_min_range_ = declare_parameter<double>("raytrace_min_range", 0.50);
+    raytrace_max_range_ = declare_parameter<double>("raytrace_max_range", 3.50);
+    obstacle_voxel_size_ = declare_parameter<double>("obstacle_voxel_size", 0.05);
+    clearing_voxel_size_ = declare_parameter<double>("clearing_voxel_size", 0.10);
+    transform_timeout_sec_ = declare_parameter<double>("transform_timeout_sec", 0.10);
+
+    validate_parameters();
+
+    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+    const auto qos = rclcpp::SensorDataQoS();
+    obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(obstacle_topic_, qos);
+    clearing_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(clearing_topic_, qos);
+    cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+      input_topic_, qos,
+      std::bind(&LocalObstacleCloudFilterNode::cloud_callback, this, std::placeholders::_1));
+
+    RCLCPP_INFO(
+      get_logger(),
+      "局部障碍点云过滤已启动：%s -> [%s, %s]，高度参考=%s 范围=[%.2f, %.2f] m，"
+      "障碍距离=[%.2f, %.2f] m，清障距离=[%.2f, %.2f] m",
+      input_topic_.c_str(), obstacle_topic_.c_str(), clearing_topic_.c_str(),
+      height_reference_frame_.c_str(), min_obstacle_height_, max_obstacle_height_,
+      obstacle_min_range_, obstacle_max_range_, raytrace_min_range_, raytrace_max_range_);
+  }
+
+private:
+  void validate_parameters() const
+  {
+    if (input_topic_.empty() || obstacle_topic_.empty() || clearing_topic_.empty()) {
+      throw std::runtime_error("input_topic、obstacle_topic 和 clearing_topic 不能为空");
+    }
+    if (height_reference_frame_.empty()) {
+      throw std::runtime_error("height_reference_frame 不能为空");
+    }
+    if (min_obstacle_height_ >= max_obstacle_height_) {
+      throw std::runtime_error("min_obstacle_height 必须小于 max_obstacle_height");
+    }
+    if (obstacle_min_range_ < 0.0 || obstacle_min_range_ >= obstacle_max_range_) {
+      throw std::runtime_error("障碍距离范围无效");
+    }
+    if (raytrace_min_range_ < 0.0 || raytrace_min_range_ >= raytrace_max_range_) {
+      throw std::runtime_error("清障距离范围无效");
+    }
+    if (raytrace_max_range_ < obstacle_max_range_) {
+      throw std::runtime_error("raytrace_max_range 不应小于 obstacle_max_range");
+    }
+    if (obstacle_voxel_size_ <= 0.0 || clearing_voxel_size_ <= 0.0) {
+      throw std::runtime_error("体素尺寸必须大于 0");
+    }
+    if (transform_timeout_sec_ < 0.0) {
+      throw std::runtime_error("transform_timeout_sec 不能小于 0");
+    }
+  }
+
+  bool lookup_reference_transform(
+    const std::string & source_frame,
+    const builtin_interfaces::msg::Time & stamp,
+    Eigen::Affine3d & reference_t_source)
+  {
+    if (source_frame == height_reference_frame_) {
+      reference_t_source = Eigen::Affine3d::Identity();
+      return true;
+    }
+
+    try {
+      const auto transform = tf_buffer_->lookupTransform(
+        height_reference_frame_, source_frame, rclcpp::Time(stamp),
+        tf2::durationFromSec(transform_timeout_sec_));
+      reference_t_source = transform_to_affine(transform);
+      return true;
+    } catch (const tf2::TransformException & error) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "等待高度裁剪 TF %s <- %s：%s",
+        height_reference_frame_.c_str(), source_frame.c_str(), error.what());
+      return false;
+    }
+  }
+
+  sensor_msgs::msg::PointCloud2 make_cloud(
+    const std_msgs::msg::Header & header,
+    const std::vector<PointXYZ> & points) const
+  {
+    sensor_msgs::msg::PointCloud2 output;
+    output.header = header;
+    sensor_msgs::PointCloud2Modifier modifier(output);
+    modifier.setPointCloud2FieldsByString(1, "xyz");
+    modifier.resize(points.size());
+
+    sensor_msgs::PointCloud2Iterator<float> iter_x(output, "x");
+    sensor_msgs::PointCloud2Iterator<float> iter_y(output, "y");
+    sensor_msgs::PointCloud2Iterator<float> iter_z(output, "z");
+    for (const auto & point : points) {
+      *iter_x = point.x;
+      *iter_y = point.y;
+      *iter_z = point.z;
+      ++iter_x;
+      ++iter_y;
+      ++iter_z;
+    }
+    return output;
+  }
+
+  void cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+  {
+    if (msg->header.frame_id.empty()) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "输入点云 frame_id 为空，已丢弃");
+      return;
+    }
+
+    Eigen::Affine3d reference_t_source = Eigen::Affine3d::Identity();
+    if (!lookup_reference_transform(msg->header.frame_id, msg->header.stamp, reference_t_source)) {
+      return;
+    }
+
+    std::vector<PointXYZ> obstacle_points;
+    std::vector<PointXYZ> clearing_points;
+    obstacle_points.reserve(msg->width * msg->height / 8U + 1U);
+    clearing_points.reserve(msg->width * msg->height / 4U + 1U);
+
+    std::unordered_set<VoxelKey, VoxelKeyHash> obstacle_voxels;
+    std::unordered_set<VoxelKey, VoxelKeyHash> clearing_voxels;
+    obstacle_voxels.reserve(obstacle_points.capacity());
+    clearing_voxels.reserve(clearing_points.capacity());
+
+    const double obstacle_min_sq = obstacle_min_range_ * obstacle_min_range_;
+    const double obstacle_max_sq = obstacle_max_range_ * obstacle_max_range_;
+    const double raytrace_min_sq = raytrace_min_range_ * raytrace_min_range_;
+    const double raytrace_max_sq = raytrace_max_range_ * raytrace_max_range_;
+
+    size_t invalid_points = 0U;
+    size_t range_rejected = 0U;
+    size_t height_rejected = 0U;
+
+    try {
+      sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg, "x");
+      sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg, "y");
+      sensor_msgs::PointCloud2ConstIterator<float> iter_z(*msg, "z");
+      for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z) {
+        const PointXYZ source_point{*iter_x, *iter_y, *iter_z};
+        if (!std::isfinite(source_point.x) ||
+          !std::isfinite(source_point.y) ||
+          !std::isfinite(source_point.z))
+        {
+          ++invalid_points;
+          continue;
+        }
+
+        const Eigen::Vector3d source(
+          static_cast<double>(source_point.x),
+          static_cast<double>(source_point.y),
+          static_cast<double>(source_point.z));
+        const double range_sq = source.squaredNorm();
+        if (range_sq < raytrace_min_sq || range_sq > raytrace_max_sq) {
+          ++range_rejected;
+          continue;
+        }
+
+        const Eigen::Vector3d reference = reference_t_source * source;
+
+        // 清障云保留完整高度范围，用背景/地面端点射线清除已经移走的动态障碍。
+        const auto clearing_key = make_voxel_key(reference, clearing_voxel_size_);
+        if (clearing_voxels.insert(clearing_key).second) {
+          clearing_points.push_back(source_point);
+        }
+
+        if (range_sq < obstacle_min_sq || range_sq > obstacle_max_sq) {
+          continue;
+        }
+        if (reference.z() < min_obstacle_height_ || reference.z() > max_obstacle_height_) {
+          ++height_rejected;
+          continue;
+        }
+
+        const auto obstacle_key = make_voxel_key(reference, obstacle_voxel_size_);
+        if (obstacle_voxels.insert(obstacle_key).second) {
+          obstacle_points.push_back(source_point);
+        }
+      }
+    } catch (const std::runtime_error & error) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "输入点云缺少 float32 x/y/z 字段：%s", error.what());
+      return;
+    }
+
+    obstacle_pub_->publish(make_cloud(msg->header, obstacle_points));
+    clearing_pub_->publish(make_cloud(msg->header, clearing_points));
+
+    const size_t input_points = static_cast<size_t>(msg->width) * msg->height;
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "局部障碍点云：输入=%zu 障碍=%zu 清障=%zu invalid=%zu range_drop=%zu height_drop=%zu",
+      input_points, obstacle_points.size(), clearing_points.size(),
+      invalid_points, range_rejected, height_rejected);
+  }
+
+  std::string input_topic_;
+  std::string obstacle_topic_;
+  std::string clearing_topic_;
+  std::string height_reference_frame_;
+
+  double min_obstacle_height_{-0.14};
+  double max_obstacle_height_{0.56};
+  double obstacle_min_range_{0.50};
+  double obstacle_max_range_{3.00};
+  double raytrace_min_range_{0.50};
+  double raytrace_max_range_{3.50};
+  double obstacle_voxel_size_{0.05};
+  double clearing_voxel_size_{0.10};
+  double transform_timeout_sec_{0.10};
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr obstacle_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr clearing_pub_;
+};
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<LocalObstacleCloudFilterNode>());
+  rclcpp::shutdown();
+  return 0;
+}

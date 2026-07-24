@@ -100,6 +100,18 @@ ament_target_dependencies(fastlio_odom_to_base_node
   tf2_ros
 )
 
+add_executable(local_obstacle_cloud_filter_node src/local_obstacle_cloud_filter_node.cpp)
+target_link_libraries(local_obstacle_cloud_filter_node
+  Eigen3::Eigen
+)
+ament_target_dependencies(local_obstacle_cloud_filter_node
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  tf2
+  tf2_ros
+)
+
 add_executable(bevplace_registration_verifier_node src/bevplace_registration_verifier_node.cpp)
 target_include_directories(bevplace_registration_verifier_node PRIVATE ${PCL_INCLUDE_DIRS})
 target_link_libraries(bevplace_registration_verifier_node
@@ -133,12 +145,15 @@ install(TARGETS
   initial_submap_localization_node
   teaser_feature_relocalization_node
   fastlio_odom_to_base_node
+  local_obstacle_cloud_filter_node
   bevplace_registration_verifier_node
   raycast_occupancy_grid_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
 install(PROGRAMS
+  scripts/wait_for_tf_ready_node.py
+  scripts/wait_for_nav2_lifecycle_ready_node.py
   scripts/bevplace_relocalization_node.py
   scripts/bevplace_offline_loop.py
   scripts/bevplace_extract_descriptors.py
@@ -165,7 +180,7 @@ install(DIRECTORY scripts/datasets
     PATTERN "*.md"
 )
 
-install(DIRECTORY config launch rviz
+install(DIRECTORY config launch rviz behavior_trees
   DESTINATION share/${PROJECT_NAME}
 )
 

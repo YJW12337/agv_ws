@@ -17,15 +17,21 @@ def generate_launch_description():
     default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
     default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml")
     default_nav2_params = os.path.join(share_dir, "config", "nav2_teaser_wheel_odom_params.yaml")
-    default_rslidar_config = os.path.join(
-        fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation.yaml"
+    default_nav_to_pose_bt_xml = os.path.join(
+        share_dir, "behavior_trees", "navigate_to_pose_navfn_with_controller_reset.xml"
     )
-    default_fastlio_config = os.path.join(fast_lio_share, "config", "rsairy.yaml")
+    default_rslidar_config = os.path.join(
+        fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation_local_avoidance.yaml"
+    )
+    default_fastlio_config = os.path.join(
+        fast_lio_share, "config", "rsairy_navigation_local_avoidance.yaml"
+    )
 
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
     teaser_config = LaunchConfiguration("teaser_config")
     nav2_params_file = LaunchConfiguration("nav2_params_file")
+    nav_to_pose_bt_xml = LaunchConfiguration("nav_to_pose_bt_xml")
     rslidar_config = LaunchConfiguration("rslidar_config")
     fastlio_config = LaunchConfiguration("fastlio_config")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
@@ -68,6 +74,11 @@ def generate_launch_description():
             "nav2_params_file",
             default_value=default_nav2_params,
             description="轮速 odom 专用 Nav2 参数文件，默认读取 /odom 和 base_footprint。",
+        ),
+        DeclareLaunchArgument(
+            "nav_to_pose_bt_xml",
+            default_value=default_nav_to_pose_bt_xml,
+            description="与 GridBased Navfn 参数匹配的定点导航行为树。",
         ),
         DeclareLaunchArgument("rslidar_config", default_value=default_rslidar_config),
         DeclareLaunchArgument("fastlio_config", default_value=default_fastlio_config),
@@ -126,10 +137,15 @@ def generate_launch_description():
                 "session_dir": session_dir,
                 "map": map_yaml,
                 "nav2_params_file": nav2_params_file,
+                "nav_to_pose_bt_xml": nav_to_pose_bt_xml,
                 "teaser_config": teaser_config,
                 "rslidar_config": rslidar_config,
                 "fastlio_config": fastlio_config,
                 "pointcloud_topic": pointcloud_topic,
+                "local_obstacle_input_topic": pointcloud_topic,
+                "local_obstacle_height_reference_frame": base_footprint_frame,
+                "local_obstacle_min_height": "0.05",
+                "local_obstacle_max_height": "0.75",
                 "map_frame": map_frame,
                 "odom_frame": odom_frame,
                 "base_frame": base_footprint_frame,
@@ -147,6 +163,7 @@ def generate_launch_description():
                 "source_already_ros_frame": "true",
                 "start_teaser": start_teaser,
                 "start_nav2": start_nav2,
+                "start_local_obstacle_filter": start_nav2,
                 "log_level": log_level,
                 "aux_output": aux_output,
                 "teaser_output": teaser_output,

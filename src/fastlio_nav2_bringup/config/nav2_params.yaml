@@ -99,16 +99,17 @@ controller_server:
       min_vel_y: 0.0
       max_vel_x: 0.25
       max_vel_y: 0.0
-      max_vel_theta: 0.8
+      # 占空比底盘暂按保守角速度运行，避免开环转向过冲后左右反复修正。
+      max_vel_theta: 0.4
       min_speed_xy: 0.0
       max_speed_xy: 0.25
       min_speed_theta: 0.0
       acc_lim_x: 1.0
       acc_lim_y: 0.0
-      acc_lim_theta: 1.6
+      acc_lim_theta: 0.7
       decel_lim_x: -1.0
       decel_lim_y: 0.0
-      decel_lim_theta: -1.6
+      decel_lim_theta: -0.7
       vx_samples: 20
       vy_samples: 1
       vtheta_samples: 20
@@ -229,9 +230,9 @@ behavior_server:
     robot_base_frame: base_link
     transform_tolerance: 0.3
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.8
+    max_rotational_vel: 0.4
     min_rotational_vel: 0.2
-    rotational_acc_lim: 1.6
+    rotational_acc_lim: 0.7
 
 waypoint_follower:
   ros__parameters:
@@ -250,10 +251,10 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
-    max_velocity: [0.25, 0.0, 0.8]
-    min_velocity: [-0.10, 0.0, -0.8]
-    max_accel: [1.0, 0.0, 1.6]
-    max_decel: [-1.0, 0.0, -1.6]
+    max_velocity: [0.25, 0.0, 0.4]
+    min_velocity: [-0.10, 0.0, -0.4]
+    max_accel: [1.0, 0.0, 0.7]
+    max_decel: [-1.0, 0.0, -0.7]
     odom_topic: /fastlio_nav2/odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

@@ -1,0 +1,24 @@
+local_obstacle_cloud_filter_node:
+  ros__parameters:
+    # 输入必须是 FAST-LIO 去畸变并已转换成 ROS 标准轴的点云。
+    input_topic: /cloud_registered_imu
+    obstacle_topic: /fastlio_nav2/local_obstacles
+    clearing_topic: /fastlio_nav2/local_clearing
+
+    # 普通 FAST-LIO odom 模式以 base_link 为高度零点；轮速模式由 launch
+    # 覆盖为 base_footprint，并把高度范围覆盖为离地 0.05～0.75 m。
+    height_reference_frame: base_link
+    min_obstacle_height: -0.14
+    max_obstacle_height: 0.56
+
+    # 导航专用 RSAIRY 驱动和 FAST-LIO blind 都设为 0.10 m；标记到 3.0 m，
+    # 额外保留 0.5 m 清障射线。
+    obstacle_min_range: 0.10
+    obstacle_max_range: 3.00
+    raytrace_min_range: 0.10
+    raytrace_max_range: 3.50
+
+    # 障碍云与 0.05 m costmap 对齐；清障云只用于射线，可更稀疏。
+    obstacle_voxel_size: 0.05
+    clearing_voxel_size: 0.10
+    transform_timeout_sec: 0.10

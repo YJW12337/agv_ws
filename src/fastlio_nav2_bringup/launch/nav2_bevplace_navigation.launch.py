@@ -5,8 +5,15 @@ from datetime import datetime
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    IncludeLaunchDescription,
+    LogInfo,
+    RegisterEventHandler,
+)
 from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -30,6 +37,7 @@ def generate_launch_description():
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
     params_file = LaunchConfiguration("params_file")
+    lattice_filepath = LaunchConfiguration("lattice_filepath")
     nav_to_pose_bt_xml = LaunchConfiguration("nav_to_pose_bt_xml")
     rviz_config = LaunchConfiguration("rviz_config")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
@@ -39,6 +47,9 @@ def generate_launch_description():
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
     start_nav2 = LaunchConfiguration("start_nav2")
+    nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
+    nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
+    nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     use_sim_time = LaunchConfiguration("use_sim_time")
     autostart = LaunchConfiguration("autostart")
     use_respawn = LaunchConfiguration("use_respawn")
@@ -57,11 +68,83 @@ def generate_launch_description():
         source_file=params_file,
         param_rewrites={
             "default_nav_to_pose_bt_xml": nav_to_pose_bt_xml,
+            "lattice_filepath": lattice_filepath,
         },
         convert_types=True,
     )
 
     tf_remappings = [("/tf", "tf"), ("/tf_static", "tf_static")]
+
+    nav2_navigation_action = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(navigation_launch),
+        launch_arguments={
+            "namespace": "",
+            "use_sim_time": use_sim_time,
+            "autostart": autostart,
+            "params_file": configured_nav2_params,
+            # Nav2 Humble 的 Python 表达式要求使用该布尔字符串形式。
+            "use_composition": "False",
+            "use_respawn": use_respawn,
+            "container_name": "nav2_container",
+            "log_level": log_level,
+        }.items(),
+        condition=IfCondition(start_nav2),
+    )
+    nav2_tf_gate = Node(
+        package="fastlio_nav2_localization",
+        executable="wait_for_tf_ready_node.py",
+        name="wait_for_nav2_tf_ready",
+        output=output,
+        parameters=[
+            {
+                "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                "global_frame": "map",
+                "parent_frame": "odom",
+                "child_frame": "base_link",
+                "timeout_sec": ParameterValue(nav2_tf_wait_timeout_sec, value_type=float),
+                "stable_samples": ParameterValue(nav2_tf_stable_samples, value_type=int),
+                "max_age_sec": ParameterValue(nav2_tf_max_age_sec, value_type=float),
+                "required_file": lattice_filepath,
+            }
+        ],
+        remappings=tf_remappings,
+        condition=IfCondition(start_nav2),
+    )
+    nav2_lifecycle_gate = Node(
+        package="fastlio_nav2_localization",
+        executable="wait_for_nav2_lifecycle_ready_node.py",
+        name="wait_for_nav2_lifecycle_ready",
+        output="screen",
+        parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}],
+        condition=IfCondition(start_nav2),
+    )
+    nav2_rviz = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="fastlio_nav2_navigation_rviz",
+        arguments=["-d", rviz_config],
+        output=output,
+        additional_env={
+            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+            "LIBGL_ALWAYS_SOFTWARE": "0",
+            "OGRE_RTT_MODE": "FBO",
+        },
+        condition=IfCondition(rviz),
+    )
+
+    def start_navigation_after_tf(event, _context):
+        if event.returncode == 0:
+            return [
+                LogInfo(msg="map/odom -> base_link TF 链已稳定，开始启动 Nav2 navigation。"),
+                nav2_navigation_action,
+                nav2_lifecycle_gate,
+            ]
+        return [LogInfo(msg="[ERROR] 导航前置检查失败，已阻止 Nav2 navigation 启动；请检查 TF 和 lattice 文件。")]
+
+    def start_rviz_after_nav2(event, _context):
+        if event.returncode == 0:
+            return [LogInfo(msg="Nav2 已全部 active，启动 RViz，现可安全发送 Goal。"), nav2_rviz]
+        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active，RViz Goal 未开放。")]
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -78,8 +161,23 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "params_file",
-            default_value=os.path.join(bringup_share, "config", "nav2_params.yaml"),
-            description="本包维护的 Nav2 参数文件。",
+            default_value=os.path.join(
+                localization_share, "config", "nav2_smac_lattice_diff_params.yaml"
+            ),
+            description="Nav2 参数文件；默认使用差速 Smac Lattice，可显式指定本包 nav2_params.yaml 回退 Navfn。",
+        ),
+        DeclareLaunchArgument(
+            "lattice_filepath",
+            default_value=os.path.join(
+                localization_share,
+                "config",
+                "lattice",
+                "5cm_resolution",
+                "0.5m_turning_radius",
+                "diff",
+                "output.json",
+            ),
+            description="随 fastlio_nav2_localization 安装的差速 Smac Lattice 运动原语。",
         ),
         DeclareLaunchArgument(
             "nav_to_pose_bt_xml",
@@ -120,6 +218,13 @@ def generate_launch_description():
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument("start_local_tracking", default_value="true"),
         DeclareLaunchArgument("start_nav2", default_value="true"),
+        DeclareLaunchArgument(
+            "nav2_tf_wait_timeout_sec",
+            default_value="60.0",
+            description="等待 map/odom->base_link 完整 TF 链的最长时间；超时后不启动 navigation。",
+        ),
+        DeclareLaunchArgument("nav2_tf_stable_samples", default_value="5"),
+        DeclareLaunchArgument("nav2_tf_max_age_sec", default_value="0.3"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("autostart", default_value="true"),
         DeclareLaunchArgument("use_respawn", default_value="false"),
@@ -197,20 +302,18 @@ def generate_launch_description():
             arguments=["--ros-args", "--log-level", log_level],
             condition=IfCondition(start_nav2),
         ),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(navigation_launch),
-            launch_arguments={
-                "namespace": "",
-                "use_sim_time": use_sim_time,
-                "autostart": autostart,
-                "params_file": configured_nav2_params,
-                # Nav2 Humble 的 Python 表达式要求使用该布尔字符串形式。
-                "use_composition": "False",
-                "use_respawn": use_respawn,
-                "container_name": "nav2_container",
-                "log_level": log_level,
-            }.items(),
-            condition=IfCondition(start_nav2),
+        nav2_tf_gate,
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=nav2_tf_gate,
+                on_exit=start_navigation_after_tf,
+            )
+        ),
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=nav2_lifecycle_gate,
+                on_exit=start_rviz_after_nav2,
+            )
         ),
         Node(
             package="fastlio_nav2_bringup",
@@ -225,18 +328,5 @@ def generate_launch_description():
                 },
             ],
             condition=IfCondition(enable_nav2_diagnostics),
-        ),
-        Node(
-            package="rviz2",
-            executable="rviz2",
-            name="fastlio_nav2_navigation_rviz",
-            arguments=["-d", rviz_config],
-            output=output,
-            additional_env={
-                "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-                "LIBGL_ALWAYS_SOFTWARE": "0",
-                "OGRE_RTT_MODE": "FBO",
-            },
-            condition=IfCondition(rviz),
         ),
     ])

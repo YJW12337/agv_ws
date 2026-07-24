@@ -1,0 +1,80 @@
+/**:
+  ros__parameters:
+    feature_extract_enable: false
+    # 导航兼顾定位约束和局部避障点密度，沿用已验证的均衡档。
+    point_filter_num: 2
+    max_iteration: 3
+    filter_size_surf: 0.3
+    filter_size_map: 0.3
+    cube_side_length: 300.0
+    runtime_pos_log_enable: false
+    map_file_path: "rsairy_map.pcd"
+    diagnostics:
+      internal_timing_log_enable: true
+      internal_timing_log_path: "mapping_sessions/fastlio_internal_timing.csv"
+      internal_timing_print_interval: 50
+      mapping_quality_publish_enable: true
+      mapping_quality_topic: "/fastlio/mapping_quality"
+      realtime_lidar_drop_enable: true
+      max_lidar_buffer_size: 3
+      max_lidar_buffer_latency_ms: 300.0
+      executor_threads: 4
+      lidar_qos_reliable: true
+      lidar_qos_depth: 5
+      imu_qos_reliable: false
+      imu_qos_depth: 20
+      imu_callback_timing_log_enable: true
+      imu_callback_timing_log_path: "mapping_sessions/fastlio_imu_callback_timing.csv"
+      imu_timing_warn_wall_gap_ms: 50.0
+      imu_timing_warn_stamp_gap_ms: 50.0
+      imu_timing_burst_wall_interval_ms: 1.0
+      imu_timing_burst_stamp_interval_ms: 2.0
+      imu_callback_queue_warn_size: 100
+      lidar_preprocess_timing_log_enable: true
+      lidar_preprocess_timing_log_path: "mapping_sessions/fastlio_lidar_preprocess_timing.csv"
+      lidar_preprocess_warn_ms: 20.0
+      lidar_preprocess_print_interval: 50
+      lidar_preprocess_stale_behind_imu_ms: 500.0
+
+    common:
+      lid_topic: "/rslidar_points"
+      imu_topic: "/rslidar_imu_data"
+      time_sync_en: false
+      time_offset_lidar_to_imu: 0.0
+
+    preprocess:
+      lidar_type: 5
+      scan_line: 96
+      scan_rate: 10
+      timestamp_unit: 0
+      # 与局部避障驱动 min_distance=0.10 m 对齐；若实测出现车体自反射、
+      # 雨雾近距噪点或定位退化，应优先恢复到 0.30～0.50 m。
+      blind: 0.10
+
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      det_range: 60.0
+      extrinsic_est_en: false
+      extrinsic_T: [0.004343, 0.004163, -0.004386]
+      extrinsic_R: [-0.021020985, -0.999637469,  0.016824040,
+                    -0.999778732,  0.021031094,  0.000424149,
+                    -0.000777823, -0.016811401, -0.999858376]
+
+    publish:
+      path_en: false
+      map_en: false
+      effect_map_en: false
+      scan_publish_en: true
+      scan_worldframe_pub_en: false
+      dense_publish_en: false
+      scan_bodyframe_pub_en: true
+      # 局部重定位与避障共用去畸变 body cloud，保留完整点密度后再由避障节点体素化。
+      dense_bodyframe_pub_en: true
+
+    pcd_save:
+      pcd_save_en: false
+      interval: -1

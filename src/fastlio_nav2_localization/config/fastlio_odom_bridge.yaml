@@ -5,6 +5,11 @@ fastlio_odom_to_base_node:
     fastlio_odom_topic: /Odometry
     fastlio_odom_frame: camera_init
     fastlio_body_frame: body
+    # 仅当这些 frame 与 fastlio_body_frame 在同一物理坐标系时才可作为别名。
+    # 若 Odometry child_frame_id 是 aft_mapped 且存在独立外参，应改 fastlio_body_frame，
+    # 并在下面配置 fastlio_pose_frame/base_to_pose_*，不要只把它加入别名。
+    # 默认不配置别名；如确有同一物理坐标系的历史 frame 名称，可在自定义 YAML 中设置
+    # fastlio_body_frame_aliases: ["实际别名"]。
 
     # Nav2 推荐的连续局部里程计链路。
     odom_frame: odom
@@ -16,6 +21,16 @@ fastlio_odom_to_base_node:
     # Nav2/RViz 默认使用系统时间；FAST-LIO/RoboSense 的原始 stamp 可能是雷达运行时间。
     # 输出给定位和导航的 odom、TF、点云统一重打系统时间，避免 TF_OLD_DATA 和 RViz 只显示 map-frame 点云。
     restamp_outputs_with_ros_time: true
+    # Odometry pose 实际对应的传感器坐标系。默认 body 与 imu_link 共点；
+    # 其他实体帧（例如 aft_mapped）必须配置该帧相对 base_link 的真实 TF/参数外参。
+    fastlio_pose_frame: imu_link
+    base_to_pose_source: tf
+    base_to_pose_x: 0.37
+    base_to_pose_y: 0.0
+    base_to_pose_z: 0.29
+    base_to_pose_roll: -0.0058817596
+    base_to_pose_pitch: -0.0053232542
+    base_to_pose_yaw: -0.0055501470
 
     # FAST-LIO/RSAIRY 当前输出按现场诊断为 -Z 前、-X 左、Y 上。
     # 这里统一转换成 ROS/Nav2 的 X 前、Y 左、Z 上：
@@ -48,8 +63,23 @@ fastlio_odom_to_base_node:
     output_cloud_topic: /cloud_registered_imu
     republished_cloud_frame: imu_link
 
-    # 默认只警告输入 frame 不一致，不直接停掉，避免 FAST-LIO 改名时节点完全无输出。
-    strict_input_frames: false
+    # 正式导航要求输入 frame 与配置一致，避免把 aft_mapped 等不同物理帧误当作 imu_link。
+    strict_input_frames: true
 
-    # FAST-LIO 的 twist 若直接复制到 base_link 会少掉杆臂修正，默认不发布 twist 数值。
+    # 默认从已完成外参补偿的连续 odom->base_link 位姿计算 Nav2 所需速度。
+    # input 仅用于已验证 FAST-LIO twist 语义正确的历史链路；zero 只用于 TF 调试。
+    twist_source: pose_difference
+    twist_min_dt_sec: 0.02
+    twist_max_dt_sec: 0.50
+    twist_max_linear_mps: 3.0
+    twist_max_angular_radps: 4.0
+    twist_linear_stddev_mps: 0.08
+    twist_angular_stddev_radps: 0.15
+    # 原始 FAST-LIO stamp 默认可能是雷达时间，不能直接与系统时间相减。
+    # 若上游确认它已经是系统 ROS 时间，可打开 age 检测，并按需要拒绝过期位姿。
+    input_stamp_is_ros_time: false
+    max_input_stamp_age_sec: 0.50
+    reject_stale_input_odom: false
+    max_odom_receive_gap_sec: 0.50
+    # 兼容旧参数；新配置应使用 twist_source。
     copy_twist: false

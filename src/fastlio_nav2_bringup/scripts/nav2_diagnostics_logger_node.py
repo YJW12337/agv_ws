@@ -49,6 +49,10 @@ def finite_or_empty(value: float):
     return "" if not math.isfinite(value) else f"{value:.9f}"
 
 
+def finite_or_none(value: float):
+    return None if not math.isfinite(value) else value
+
+
 def quaternion_yaw(q) -> float:
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
@@ -330,6 +334,7 @@ class Nav2DiagnosticsLogger(Node):
         self.health_state_since: Dict[str, float] = {}
         self.rosout_last_seen: Dict[Tuple[str, str], float] = {}
         self.rosout_repeats: Dict[Tuple[str, str], Dict[str, object]] = {}
+        self.latest_rosout_by_logger: Dict[str, Tuple[float, int, str]] = {}
         self.global_plan_endpoint_key = None
         self.local_plan_endpoint_key = None
         self.last_feedback_recovery_count = 0
@@ -722,11 +727,61 @@ class Nav2DiagnosticsLogger(Node):
             # 正常 1 Hz 重规划会制造大量内部 CANCELED/SUCCEEDED；
             # 仅 ABORTED 立即保留，其余终态在周期汇总中记录计数。
             elif item_status == GoalStatus.STATUS_ABORTED:
+                details = {"goal_uuid": item_uuid, "goal_stamp_sec": item_stamp}
+                if name == "follow_path":
+                    # Humble 的 nav2_msgs/action/FollowPath Result 只有 std_msgs/Empty，
+                    # status 旁路无法得到新版 Nav2 才提供的 error_code/error_msg。
+                    # 因此同时固化 action 状态、控制现场和最近 controller ROSOUT，
+                    # 避免把 STATUS_ABORTED(6) 误当成控制器内部错误码。
+                    now_sec = self._now_sec()
+                    controller_rosouts = [
+                        record
+                        for logger_name, record in self.latest_rosout_by_logger.items()
+                        if "controller_server" in logger_name
+                    ]
+                    recent_rosout = max(controller_rosouts, default=None, key=lambda x: x[0])
+                    details.update(
+                        {
+                            "action_status_code": item_status,
+                            "action_status_name": terminal_name,
+                            "error_code": None,
+                            "error_msg": None,
+                            "result_interface": "std_msgs/Empty",
+                            "result_interface_has_error_fields": False,
+                            "diagnostic_message": (
+                                "Humble FollowPath Result 未定义 error_code/error_msg；"
+                                "请结合本事件控制现场和 controller_rosout 判断。"
+                            ),
+                            "cmd_vel_nav_linear_x": self.cmd_vel_nav.linear_x,
+                            "cmd_vel_nav_angular_z": self.cmd_vel_nav.angular_z,
+                            "cmd_vel_linear_x": self.cmd_vel.linear_x,
+                            "cmd_vel_angular_z": self.cmd_vel.angular_z,
+                            "cmd_vel_nav_age_sec": finite_or_none(
+                                self.cmd_vel_nav.age(now_sec)
+                            ),
+                            "cmd_vel_age_sec": finite_or_none(self.cmd_vel.age(now_sec)),
+                            "distance_remaining_m": finite_or_none(
+                                self.navigation_feedback.distance_remaining_m
+                            ),
+                            "plan_age_sec": finite_or_none(self.global_plan.age(now_sec)),
+                            "local_plan_age_sec": finite_or_none(
+                                self.local_plan.age(now_sec)
+                            ),
+                        }
+                    )
+                    if recent_rosout is not None and now_sec - recent_rosout[0] <= 2.0:
+                        details.update(
+                            {
+                                "controller_rosout_age_sec": now_sec - recent_rosout[0],
+                                "controller_rosout_level": recent_rosout[1],
+                                "controller_rosout": recent_rosout[2],
+                            }
+                        )
                 self._event(
-                    "ACTION_TERMINAL",
+                    "ACTION_RESULT" if name == "follow_path" else "ACTION_TERMINAL",
                     name,
                     terminal_name,
-                    {"goal_uuid": item_uuid, "goal_stamp_sec": item_stamp},
+                    details,
                 )
 
         latest = max(
@@ -750,6 +805,10 @@ class Nav2DiagnosticsLogger(Node):
             )
 
     def _rosout_callback(self, msg: Log):
+        if any(token in msg.name for token in self.rosout_logger_filters):
+            self.latest_rosout_by_logger[msg.name] = (
+                self._now_sec(), int(msg.level), msg.msg
+            )
         if int(msg.level) < self.rosout_min_level:
             return
         if not any(token in msg.name for token in self.rosout_logger_filters):
