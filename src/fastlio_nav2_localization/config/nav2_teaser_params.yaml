@@ -146,6 +146,7 @@ local_costmap:
         observation_sources: marking_cloud clearing_cloud
         marking_cloud:
           topic: /fastlio_nav2/local_obstacles
+          sensor_frame: imu_link
           data_type: PointCloud2
           min_obstacle_height: -0.20
           max_obstacle_height: 0.80
@@ -155,6 +156,7 @@ local_costmap:
           clearing: false
         clearing_cloud:
           topic: /fastlio_nav2/local_clearing
+          sensor_frame: imu_link
           data_type: PointCloud2
           min_obstacle_height: -10.0
           max_obstacle_height: 10.0
