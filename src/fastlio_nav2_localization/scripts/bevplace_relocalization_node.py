@@ -360,6 +360,8 @@ class BevplaceRelocalizationNode(Node):
                 ("verifier_status_topic", "/fastlio_nav2/bevplace/verifier/status"),
                 ("local_tracking_status_topic", "/fastlio_nav2/bevplace/local_tracking/status"),
                 ("require_local_tracking_accept", False),
+                ("enable_hibernate_after_localized", True),
+                ("lost_tracking_trigger_keywords", ["switch_mode mode=GLOBAL_RECOVERY"]),
             ],
         )
         self.session_dir = Path(self.get_parameter("session_dir").value)
@@ -423,12 +425,19 @@ class BevplaceRelocalizationNode(Node):
         self.require_local_tracking_accept = bool(
             self.get_parameter("require_local_tracking_accept").value
         )
+        self.enable_hibernate_after_localized = bool(
+            self.get_parameter("enable_hibernate_after_localized").value
+        )
+        self.lost_tracking_trigger_keywords = list(
+            self.get_parameter("lost_tracking_trigger_keywords").value
+        )
 
         self.frames: Deque[FrameRecord] = deque()
         self.database: List[DatabaseEntry] = []
         self.model = None
         self.torch = None
         self.localization_finished = False
+        self.cloud_sub_active = True
         self.awaiting_verifier = False
         self.last_attempt_odom_t_lidar: Optional[np.ndarray] = None
         self.last_attempt_stamp: Optional[Time] = None
@@ -506,6 +515,8 @@ class BevplaceRelocalizationNode(Node):
                 self.publish_status(
                     f"BEVPlace++匹配成功：small_gicp 验证通过，已建立 map->odom。详情=[{text}]"
                 )
+            if self.enable_hibernate_after_localized:
+                self._hibernate()
             return
         if "bevplace_verifier reject" in text and self.awaiting_verifier:
             self.awaiting_verifier = False
@@ -516,9 +527,22 @@ class BevplaceRelocalizationNode(Node):
 
     def local_tracking_status_callback(self, msg: String) -> None:
         text = msg.data
+        # 检测局部跟踪丢失 → 唤醒 BEVPlace 重新全局搜索
+        if not self.cloud_sub_active:
+            for keyword in self.lost_tracking_trigger_keywords:
+                if keyword in text:
+                    self._wakeup()
+                    self.publish_status(
+                        f"BEVPlace++ 检测到局部跟踪丢失信号 (keyword={keyword})，已触发重新全局搜索。"
+                        f"详情=[{text}]"
+                    )
+                    return
+            return
+
+        # TEASER 已在 LOCAL_TRACKING 模式（BEVPlace种子、人工初值、或odom prior自行恢复）
         accepted = (
-            "manual_initial_pose_accepted mode=LOCAL_TRACKING" in text
-            or "external_initial_pose_accepted mode=LOCAL_TRACKING" in text
+            "accepted mode=LOCAL_TRACKING" in text
+            or "accept source=local_tracking mode=LOCAL_TRACKING" in text
         )
         if not accepted:
             return
@@ -526,11 +550,15 @@ class BevplaceRelocalizationNode(Node):
         self.localization_finished = True
         if "external_initial_pose_accepted" in text:
             source = "BEVPlace++定位种子"
-        else:
+        elif "manual_initial_pose_accepted" in text:
             source = "人工初值"
+        else:
+            source = "TEASER 局部跟踪（odom prior 恢复）"
         self.publish_status(
             f"{source}已由 poses_optimized 局部跟踪接管，后续定时使用 odom prior + GICP 校正。"
         )
+        if self.enable_hibernate_after_localized:
+            self._hibernate()
 
     def moved_since_last_attempt(self, odom_t_lidar: np.ndarray) -> Tuple[bool, float, float]:
         if self.last_attempt_odom_t_lidar is None:
@@ -546,6 +574,43 @@ class BevplaceRelocalizationNode(Node):
         if path.is_absolute():
             return path
         return (base if base is not None else self.session_dir) / path
+
+    def _hibernate(self) -> None:
+        """定位成功后销毁点云订阅，停止消耗 CPU 做无用的点云累积。"""
+        if not self.cloud_sub_active:
+            return
+        self.destroy_subscription(self.cloud_sub)
+        self.cloud_sub_active = False
+        self.frames.clear()
+        self.publish_status(
+            "BEVPlace++ 已休眠：定位成功，点云订阅已关闭，等待局部跟踪丢失后自动唤醒。"
+        )
+        self.get_logger().info("BEVPlace++ hibernated: cloud subscription destroyed")
+
+    def _wakeup(self) -> None:
+        """局部跟踪丢失时重新创建点云订阅，开始新一轮全局搜索。"""
+        if self.cloud_sub_active:
+            return
+        sensor_qos = QoSProfile(
+            reliability=QoSReliabilityPolicy.BEST_EFFORT,
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
+        self.cloud_sub = self.create_subscription(
+            PointCloud2, self.pointcloud_topic, self.cloud_callback, sensor_qos)
+        self.cloud_sub_active = True
+        self.localization_finished = False
+        self.awaiting_verifier = False
+        self.last_attempt_odom_t_lidar = None
+        self.last_attempt_stamp = None
+        self.attempt_count = 0
+        self.waiting_motion_status_count = 0
+        self.latest_tf_fallback_count = 0
+        self.frames.clear()
+        self.publish_status(
+            "BEVPlace++ 已唤醒：检测到局部跟踪丢失，重新开始全局搜索。"
+        )
+        self.get_logger().info("BEVPlace++ woken up: re-subscribed to point cloud for global search")
 
     def load_model(self) -> None:
         try:
@@ -798,7 +863,7 @@ class BevplaceRelocalizationNode(Node):
         return db_t_query, inliers, ratio
 
     def try_relocalize(self) -> None:
-        if self.localization_finished:
+        if self.localization_finished or not self.cloud_sub_active:
             return
         built = self.build_current_local_bev()
         if built is None:

@@ -2,10 +2,10 @@
   ros__parameters:
     feature_extract_enable: false
     # 建图均衡参数：保留实时性，同时给关键帧/回环后端足够几何点。
-    point_filter_num: 3
-    max_iteration: 3
-    filter_size_surf: 0.5
-    filter_size_map: 0.5
+    point_filter_num: 6
+    max_iteration: 2
+    filter_size_surf: 0.8
+    filter_size_map: 0.8
     cube_side_length: 300.0
     runtime_pos_log_enable: false
     map_file_path: "rsairy_map.pcd"

@@ -5,20 +5,34 @@ local_obstacle_cloud_filter_node:
     obstacle_topic: /fastlio_nav2/local_obstacles
     clearing_topic: /fastlio_nav2/local_clearing
 
-    # 普通 FAST-LIO odom 模式以 base_link 为高度零点；轮速模式由 launch
-    # 覆盖为 base_footprint，并把高度范围覆盖为离地 0.05～0.75 m。
-    height_reference_frame: base_link
-    min_obstacle_height: -0.14
-    max_obstacle_height: 0.56
+    # 以雷达坐标系 (camera_init) 为高度零点，过滤雷达下方 0.3m 到上方 0.1m。
+    height_reference_frame: camera_init
+    min_obstacle_height: -0.3
+    max_obstacle_height: 0.1
 
-    # 导航专用 RSAIRY 驱动和 FAST-LIO blind 都设为 0.10 m；标记到 3.0 m，
-    # 额外保留 0.5 m 清障射线。
-    obstacle_min_range: 0.10
-    obstacle_max_range: 3.00
+    # obstacle_min_range 基于 base_link 水平距离，过滤车身本体 0.3 m 内的障碍点云；
+    # 最大标记到 5.0 m，额外保留 0.5 m 清障射线。
+    obstacle_min_range: 0.30
+    obstacle_max_range: 5.00
     raytrace_min_range: 0.10
-    raytrace_max_range: 3.50
+    raytrace_max_range: 5.50
 
     # 障碍云与 0.05 m costmap 对齐；清障云只用于射线，可更稀疏。
     obstacle_voxel_size: 0.05
     clearing_voxel_size: 0.10
     transform_timeout_sec: 0.10
+
+    # 只保留小车正前方这个 FOV 角度内的障碍点云，侧面和后方忽略。90° 即 ±45°。
+    obstacle_fov_deg: 90.0
+
+    # ---- 车身包围盒过滤 (base_link 坐标系，替换粗糙的 min_range 圆柱盲区) ----
+    # 仅丢弃真正落在机器人 3D 包围盒内的点（车身本体反射）。
+    # 盒子外的近距离点（如车侧 5cm 处的墙壁）会被保留作为障碍物。
+    robot_body_filter_enabled: true
+    # 只过滤车头前方贴地区域：30cm长 × 50cm宽 × 40cm高
+    robot_body_x_min: 0.40
+    robot_body_x_max: 0.70
+    robot_body_y_min: -0.25
+    robot_body_y_max: 0.25
+    robot_body_z_min: 0.0
+    robot_body_z_max: 0.40

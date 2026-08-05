@@ -74,22 +74,22 @@ controller_server:
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.5
     min_theta_velocity_threshold: 0.001
-    failure_tolerance: 100.0
+    failure_tolerance: 0.3
     progress_checker_plugin: progress_checker
     goal_checker_plugins: ["general_goal_checker"]
     controller_plugins: ["FollowPath"]
 
     progress_checker:
-      plugin: nav2_controller::SimpleProgressChecker
-      required_movement_radius: 0.05
-      required_movement_angle: 0.50
-      movement_time_allowance: 120.0
+      plugin: nav2_controller::PoseProgressChecker
+      required_movement_radius: 0.20
+      required_movement_angle: 0.30
+      movement_time_allowance: 10.0
 
     general_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
-      stateful: false
-      xy_goal_tolerance: 0.3
-      yaw_goal_tolerance: 6.28
+      stateful: true
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 0.25
 
     FollowPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
@@ -100,9 +100,9 @@ controller_server:
       lookahead_time: 1.5
       use_velocity_scaled_lookahead_dist: true
       transform_tolerance: 0.3
-      min_approach_linear_velocity: 0.0
-      approach_velocity_scaling_dist: 0.0
-      use_collision_detection: false
+      min_approach_linear_velocity: 0.05
+      approach_velocity_scaling_dist: 0.60
+      use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 2.0
       use_regulated_linear_velocity_scaling: true
       use_cost_regulated_linear_velocity_scaling: true
@@ -150,7 +150,6 @@ local_costmap:
         combination_method: 1
         observation_sources: marking_cloud clearing_cloud
         marking_cloud:
-          sensor_frame: imu_link
           topic: /fastlio_nav2/local_obstacles
           data_type: PointCloud2
           min_obstacle_height: -0.20
@@ -160,7 +159,6 @@ local_costmap:
           marking: true
           clearing: false
         clearing_cloud:
-          sensor_frame: imu_link
           topic: /fastlio_nav2/local_clearing
           data_type: PointCloud2
           min_obstacle_height: -10.0
@@ -172,7 +170,7 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.20
+        inflation_radius: 0.30
       always_send_full_costmap: true
 
 global_costmap:
@@ -194,7 +192,7 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.20
+        inflation_radius: 0.30
       always_send_full_costmap: true
 
 map_server:

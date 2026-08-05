@@ -108,6 +108,17 @@ public:
     obstacle_voxel_size_ = declare_parameter<double>("obstacle_voxel_size", 0.05);
     clearing_voxel_size_ = declare_parameter<double>("clearing_voxel_size", 0.10);
     transform_timeout_sec_ = declare_parameter<double>("transform_timeout_sec", 0.10);
+    obstacle_fov_deg_ = declare_parameter<double>("obstacle_fov_deg", 90.0);
+
+    // ---- 车身包围盒过滤 (替代粗糙的 min_range 圆柱盲区) ----
+    robot_body_filter_enabled_ =
+      declare_parameter<bool>("robot_body_filter_enabled", true);
+    robot_body_x_min_ = declare_parameter<double>("robot_body_x_min", -0.50);
+    robot_body_x_max_ = declare_parameter<double>("robot_body_x_max", 0.50);
+    robot_body_y_min_ = declare_parameter<double>("robot_body_y_min", -0.42);
+    robot_body_y_max_ = declare_parameter<double>("robot_body_y_max", 0.42);
+    robot_body_z_min_ = declare_parameter<double>("robot_body_z_min", -0.40);
+    robot_body_z_max_ = declare_parameter<double>("robot_body_z_max", 0.90);
 
     validate_parameters();
 
@@ -124,10 +135,15 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "局部障碍点云过滤已启动：%s -> [%s, %s]，高度参考=%s 范围=[%.2f, %.2f] m，"
-      "障碍距离=[%.2f, %.2f] m，清障距离=[%.2f, %.2f] m",
+      "障碍距离=[%.2f, %.2f] m，清障距离=[%.2f, %.2f] m，"
+      "车身包围盒=%s [x=%.2f~%.2f, y=%.2f~%.2f, z=%.2f~%.2f]",
       input_topic_.c_str(), obstacle_topic_.c_str(), clearing_topic_.c_str(),
       height_reference_frame_.c_str(), min_obstacle_height_, max_obstacle_height_,
-      obstacle_min_range_, obstacle_max_range_, raytrace_min_range_, raytrace_max_range_);
+      obstacle_min_range_, obstacle_max_range_, raytrace_min_range_, raytrace_max_range_,
+      robot_body_filter_enabled_ ? "ON" : "OFF",
+      robot_body_x_min_, robot_body_x_max_,
+      robot_body_y_min_, robot_body_y_max_,
+      robot_body_z_min_, robot_body_z_max_);
   }
 
 private:
@@ -157,29 +173,33 @@ private:
     if (transform_timeout_sec_ < 0.0) {
       throw std::runtime_error("transform_timeout_sec 不能小于 0");
     }
+    if (obstacle_fov_deg_ < 0.0 || obstacle_fov_deg_ > 360.0) {
+      throw std::runtime_error("obstacle_fov_deg 必须在 [0, 360] 之间");
+    }
   }
 
-  bool lookup_reference_transform(
+  bool lookup_transform(
+    const std::string & target_frame,
     const std::string & source_frame,
     const builtin_interfaces::msg::Time & stamp,
-    Eigen::Affine3d & reference_t_source)
+    Eigen::Affine3d & target_t_source)
   {
-    if (source_frame == height_reference_frame_) {
-      reference_t_source = Eigen::Affine3d::Identity();
+    if (source_frame == target_frame) {
+      target_t_source = Eigen::Affine3d::Identity();
       return true;
     }
 
     try {
       const auto transform = tf_buffer_->lookupTransform(
-        height_reference_frame_, source_frame, rclcpp::Time(stamp),
+        target_frame, source_frame, rclcpp::Time(stamp),
         tf2::durationFromSec(transform_timeout_sec_));
-      reference_t_source = transform_to_affine(transform);
+      target_t_source = transform_to_affine(transform);
       return true;
     } catch (const tf2::TransformException & error) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000,
-        "等待高度裁剪 TF %s <- %s：%s",
-        height_reference_frame_.c_str(), source_frame.c_str(), error.what());
+        "等待 TF %s <- %s：%s",
+        target_frame.c_str(), source_frame.c_str(), error.what());
       return false;
     }
   }
@@ -216,9 +236,16 @@ private:
     }
 
     Eigen::Affine3d reference_t_source = Eigen::Affine3d::Identity();
-    if (!lookup_reference_transform(msg->header.frame_id, msg->header.stamp, reference_t_source)) {
+    if (!lookup_transform(
+        height_reference_frame_, msg->header.frame_id, msg->header.stamp, reference_t_source))
+    {
       return;
     }
+
+    // 车身包围盒过滤用 base_link 坐标
+    Eigen::Affine3d base_t_source = Eigen::Affine3d::Identity();
+    const bool have_base_tf = robot_body_filter_enabled_ &&
+      lookup_transform("base_link", msg->header.frame_id, msg->header.stamp, base_t_source);
 
     std::vector<PointXYZ> obstacle_points;
     std::vector<PointXYZ> clearing_points;
@@ -238,6 +265,7 @@ private:
     size_t invalid_points = 0U;
     size_t range_rejected = 0U;
     size_t height_rejected = 0U;
+    size_t body_rejected = 0U;
 
     try {
       sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg, "x");
@@ -271,8 +299,41 @@ private:
           clearing_points.push_back(source_point);
         }
 
-        if (range_sq < obstacle_min_sq || range_sq > obstacle_max_sq) {
+        // ---- 车身包围盒过滤 (base_link 坐标系) ----
+        if (robot_body_filter_enabled_ && have_base_tf) {
+          const Eigen::Vector3d base = base_t_source * source;
+          if (base.x() >= robot_body_x_min_ && base.x() <= robot_body_x_max_ &&
+            base.y() >= robot_body_y_min_ && base.y() <= robot_body_y_max_ &&
+            base.z() >= robot_body_z_min_ && base.z() <= robot_body_z_max_)
+          {
+            ++body_rejected;
+            continue;
+          }
+        } else {
+          // fallback: TF 不可用时退化为小半径圆柱过滤
+          const double body_horizontal_sq =
+            reference.x() * reference.x() + reference.y() * reference.y();
+          if (body_horizontal_sq < obstacle_min_sq) {
+            ++body_rejected;
+            continue;
+          }
+        }
+
+        // 最大距离过滤 (保留，用于限制障碍标记范围)
+        const double body_horizontal_sq =
+          reference.x() * reference.x() + reference.y() * reference.y();
+        if (body_horizontal_sq > obstacle_max_sq) {
+          ++body_rejected;
           continue;
+        }
+
+        // 只保留小车正前方 FOV 内的障碍点云，忽略侧面和后方
+        if (obstacle_fov_deg_ > 0.0 && obstacle_fov_deg_ < 360.0) {
+          const double fov_half = (obstacle_fov_deg_ / 2.0) * M_PI / 180.0;
+          const double angle = std::atan2(reference.y(), reference.x());
+          if (std::abs(angle) > fov_half) {
+            continue;
+          }
         }
         if (reference.z() < min_obstacle_height_ || reference.z() > max_obstacle_height_) {
           ++height_rejected;
@@ -297,9 +358,9 @@ private:
     const size_t input_points = static_cast<size_t>(msg->width) * msg->height;
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 2000,
-      "局部障碍点云：输入=%zu 障碍=%zu 清障=%zu invalid=%zu range_drop=%zu height_drop=%zu",
+      "局部障碍点云：输入=%zu 障碍=%zu 清障=%zu invalid=%zu range_drop=%zu height_drop=%zu body_drop=%zu",
       input_points, obstacle_points.size(), clearing_points.size(),
-      invalid_points, range_rejected, height_rejected);
+      invalid_points, range_rejected, height_rejected, body_rejected);
   }
 
   std::string input_topic_;
@@ -316,6 +377,16 @@ private:
   double obstacle_voxel_size_{0.05};
   double clearing_voxel_size_{0.10};
   double transform_timeout_sec_{0.10};
+  double obstacle_fov_deg_{90.0};
+
+  // 车身包围盒
+  bool robot_body_filter_enabled_{true};
+  double robot_body_x_min_{-0.40};
+  double robot_body_x_max_{0.50};
+  double robot_body_y_min_{-0.42};
+  double robot_body_y_max_{0.42};
+  double robot_body_z_min_{-0.30};
+  double robot_body_z_max_{0.80};
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

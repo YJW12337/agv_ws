@@ -47,7 +47,7 @@ teaser_feature_relocalization_node:
     # 手动初值是用户明确给出的 prior，比自动跟踪更有耐心；
     # 若 enable_global_recovery_after_local_tracking_lost=false，失败到阈值后也不进自动模式，只等待新的 odom prior。
     manual_local_tracking_failure_threshold: 12
-    enable_global_recovery_after_local_tracking_lost: false
+    enable_global_recovery_after_local_tracking_lost: true
 
     # RViz/Nav2 初值接口。/initialpose 可随时覆盖当前结果并进入手动初值局部跟踪。
     # 手动初值语义按 Nav2 习惯：map 坐标系下的 base_link 位姿。

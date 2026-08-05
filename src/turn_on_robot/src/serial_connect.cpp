@@ -82,7 +82,7 @@ const float MAX_DUTY = 1000.0f;   // 占空比上限（绝大多数电机是 100
 const float MIN_DUTY = -1000.0f;
 const float DUTY_GAIN = 750.0f;
 // 在全局区添加（放在宏定义附近即可）
-const float turn_scale = 0.4f;  // 自行微调：0.2 ~ 0.6 效果最佳
+const float turn_scale = 0.2f;  // 转弯/旋转占空比减半
 
 // CAN 接收线程与 ROS 回调线程之间通过原子量传递最新电机反馈。
 std::atomic<int32_t> latest_left_erpm{0};

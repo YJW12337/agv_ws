@@ -1,6 +1,6 @@
 <!--
   定点导航行为树：
-  1. 以 1 Hz 更新全局路径；
+  1. 以 0.33 Hz 更新全局路径；
   2. FollowPath 在同一导航任务内持续运行，周期重规划只更新路径；
   3. FollowPath 真正失败后清理局部代价地图并重试；
   4. 新 NavigateToPose Goal 的抢占和旧控制器 Goal 终止交给 Nav2 action/BT navigator，
@@ -10,7 +10,7 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="6" name="NavigateRecovery">
       <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="1.0">
+        <RateController hz="0.33">
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
             <!-- 默认 Nav2 参数使用 SmacPlannerLattice，规划器 ID 必须与 planner_plugins 中的 Lattice 一致。 -->
             <ComputePathToPose goal="{goal}" path="{path}" planner_id="Lattice"/>

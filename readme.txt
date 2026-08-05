@@ -387,3 +387,14 @@ ros2 launch cover bringup_all_launch.py \
 #   bringup_all_launch.py                            ← odom+传感器+Nav2 一键启动
 #   odometry_launch.py                               ← robot_state_publisher + turn_on_robot
 #   sensors_launch.py                                ← LiDAR + pointcloud_to_laserscan
+
+SESSION=mapping_sessions/2026-07-18_14-39-09
+
+# DWB（局部重规划绕行，现在默认）
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
+session_dir:=$SESSION
+
+# RPP（纯追踪+碰撞停车，旧版本）
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
+  params_file:=/home/yu/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/nav2_smac_lattice_diff_params.yaml
+
