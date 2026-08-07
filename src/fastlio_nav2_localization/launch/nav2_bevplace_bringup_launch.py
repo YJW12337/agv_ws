@@ -35,6 +35,11 @@ def generate_launch_description():
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
+    odom_bridge_enable_odom_input = LaunchConfiguration("odom_bridge_enable_odom_input")
+    odom_bridge_publish_tf = LaunchConfiguration("odom_bridge_publish_tf")
+    odom_bridge_publish_odom = LaunchConfiguration("odom_bridge_publish_odom")
+    base_frame = LaunchConfiguration("base_frame")
+    local_obstacle_height_reference_frame = LaunchConfiguration("local_obstacle_height_reference_frame")
     # 内层 nav2_teaser bringup 使用 rviz 参数关闭自身 RViz；这里必须使用独立参数，避免被内层覆盖。
     bevplace_rviz = LaunchConfiguration("bevplace_rviz")
     rviz_config = LaunchConfiguration("rviz_config")
@@ -79,8 +84,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "nav2_params_file",
-            default_value=os.path.join(share_dir, "config", "nav2_smac_lattice_diff_params.yaml"),
-            description="Nav2 参数文件；默认使用差速 Smac Lattice，可显式指定 nav2_teaser_params.yaml 回退 Navfn。",
+            default_value=os.path.join(share_dir, "config", "nav2_teaser_wheel_odom_params.yaml"),
+            description="Nav2 参数文件；默认使用轮速 odom + base_footprint，可显式指定回退 Smac Lattice。",
         ),
         DeclareLaunchArgument(
             "lattice_filepath",
@@ -131,6 +136,31 @@ def generate_launch_description():
             description="BEVPlace 或人工初值成功后，启动 poses_optimized + odom prior + GICP 局部跟踪。",
         ),
         DeclareLaunchArgument(
+            "odom_bridge_enable_odom_input",
+            default_value="false",
+            description="轮速 odom 模式设为 false，不订阅 FAST-LIO /Odometry。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_publish_tf",
+            default_value="false",
+            description="轮速 odom 模式设为 false，odom→base 由 serial_connect 发布。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_publish_odom",
+            default_value="false",
+            description="轮速 odom 模式设为 false，/odom 由 serial_connect 发布。",
+        ),
+        DeclareLaunchArgument(
+            "base_frame",
+            default_value="base_footprint",
+            description="机器人基准帧；轮速模式使用 base_footprint。",
+        ),
+        DeclareLaunchArgument(
+            "local_obstacle_height_reference_frame",
+            default_value="base_footprint",
+            description="局部障碍高度裁剪参考帧；轮速模式使用 base_footprint。",
+        ),
+        DeclareLaunchArgument(
             "bevplace_rviz",
             default_value="true",
             description="是否启动 BEVPlace 专用 RViz。",
@@ -162,6 +192,11 @@ def generate_launch_description():
                 "nav2_tf_max_age_sec": nav2_tf_max_age_sec,
                 "rviz": "false",
                 "navigation_log_name": navigation_log_name,
+                "odom_bridge_enable_odom_input": odom_bridge_enable_odom_input,
+                "odom_bridge_publish_tf": odom_bridge_publish_tf,
+                "odom_bridge_publish_odom": odom_bridge_publish_odom,
+                "base_frame": base_frame,
+                "local_obstacle_height_reference_frame": local_obstacle_height_reference_frame,
             }.items(),
         ),
         Node(
@@ -216,7 +251,7 @@ def generate_launch_description():
                     "pointcloud_topic": pointcloud_topic,
                     "map_frame": "map",
                     "odom_frame": "odom",
-                    "base_frame": "base_link",
+                    "base_frame": base_frame,
                     "lidar_frame": "imu_link",
                     "source_already_ros_frame": True,
                     # BEVPlace 负责全局召回；该节点只等待人工/BEVPlace 种子并做局部跟踪。

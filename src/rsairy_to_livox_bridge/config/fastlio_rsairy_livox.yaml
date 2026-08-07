@@ -2,11 +2,11 @@
   ros__parameters:
     feature_extract_enable: false
     # 建图均衡参数：保留实时性，同时给关键帧/回环后端足够几何点。
-    point_filter_num: 6
+    point_filter_num: 10
     max_iteration: 2
-    filter_size_surf: 0.8
-    filter_size_map: 0.8
-    cube_side_length: 300.0
+    filter_size_surf: 1.2
+    filter_size_map: 1.2
+    cube_side_length: 100.0
     runtime_pos_log_enable: false
     map_file_path: "rsairy_map.pcd"
 
@@ -29,7 +29,7 @@
       b_acc_cov: 0.0001
       b_gyr_cov: 0.0001
       fov_degree: 360.0
-      det_range: 60.0
+      det_range: 30.0
       extrinsic_est_en: false
       # FAST-LIO defines this as LiDAR pose in IMU body frame.
       # This is the RSAIRY DIFOP factory quaternion inverse candidate used as LiDAR -> IMU.
@@ -41,7 +41,7 @@
     publish:
       path_en: true
       map_en: false
-      effect_map_en: true
+      effect_map_en: false
       scan_publish_en: true
       scan_worldframe_pub_en: true
       dense_publish_en: false

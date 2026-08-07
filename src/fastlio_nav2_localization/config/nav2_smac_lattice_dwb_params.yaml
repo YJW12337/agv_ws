@@ -96,13 +96,13 @@ controller_server:
       debug_trajectory_details: false
 
       # 速度限制
-      min_vel_x: 0.05
+      min_vel_x: 0.10
       min_vel_y: 0.0
-      max_vel_x: 0.20
+      max_vel_x: 0.10
       max_vel_y: 0.0
       max_vel_theta: 0.70
       min_speed_xy: 0.10
-      max_speed_xy: 0.20
+      max_speed_xy: 0.10
       min_speed_theta: 0.0
 
       # 加速度限制
@@ -114,7 +114,7 @@ controller_server:
       decel_lim_theta: -1.5
 
       # 速度空间采样
-      vx_samples: 6
+      vx_samples: 1
       vy_samples: 1
       vtheta_samples: 40
       sim_time: 7.5
@@ -132,11 +132,11 @@ controller_server:
         ["RotateToGoal", "Oscillation", "BaseObstacle",
          "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
 
-      BaseObstacle.scale: 50.0
+      BaseObstacle.scale: 20.0
 
-      PathAlign.scale: 0.1
+      PathAlign.scale: 0.3
       PathAlign.forward_point_distance: 0.8
-      PathDist.scale: 0.1
+      PathDist.scale: 0.3
 
       GoalAlign.scale: 8.0
       GoalAlign.forward_point_distance: 0.5
@@ -178,8 +178,8 @@ local_costmap:
         marking_cloud:
           topic: /fastlio_nav2/local_obstacles
           data_type: PointCloud2
-          min_obstacle_height: -0.20
-          max_obstacle_height: 0.80
+          min_obstacle_height: 0.35
+          max_obstacle_height: 0.60
           obstacle_min_range: 0.10
           obstacle_max_range: 5.00
           marking: true
@@ -302,7 +302,7 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
-    max_velocity: [0.20, 0.0, 0.80]
+    max_velocity: [0.10, 0.0, 0.70]
     min_velocity: [-0.15, 0.0, -0.8]
     max_accel: [1.0, 0.0, 1.0]
     max_decel: [-1.0, 0.0, -1.0]

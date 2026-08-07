@@ -5,10 +5,10 @@ local_obstacle_cloud_filter_node:
     obstacle_topic: /fastlio_nav2/local_obstacles
     clearing_topic: /fastlio_nav2/local_clearing
 
-    # 以雷达坐标系 (camera_init) 为高度零点，过滤雷达下方 0.3m 到上方 0.1m。
-    height_reference_frame: camera_init
-    min_obstacle_height: -0.3
-    max_obstacle_height: 0.1
+    # 以 base_footprint (地平面) 为高度零点，过滤地面以上 30cm~60cm 的障碍物。
+    height_reference_frame: base_footprint
+    min_obstacle_height: 0.35
+    max_obstacle_height: 0.60
 
     # obstacle_min_range 基于 base_link 水平距离，过滤车身本体 0.3 m 内的障碍点云；
     # 最大标记到 5.0 m，额外保留 0.5 m 清障射线。

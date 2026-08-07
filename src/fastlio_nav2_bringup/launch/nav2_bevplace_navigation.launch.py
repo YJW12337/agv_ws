@@ -162,9 +162,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "params_file",
             default_value=os.path.join(
-                localization_share, "config", "nav2_smac_lattice_dwb_params.yaml"
+                localization_share, "config", "nav2_teaser_wheel_odom_params.yaml"
             ),
-            description="Nav2 参数文件；默认使用差速 Smac Lattice，可显式指定本包 nav2_params.yaml 回退 Navfn。",
+            description="Nav2 参数文件；默认使用轮速 odom + base_footprint，可显式指定回退 Smac Lattice。",
         ),
         DeclareLaunchArgument(
             "lattice_filepath",

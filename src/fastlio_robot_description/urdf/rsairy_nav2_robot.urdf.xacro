@@ -3,7 +3,7 @@
   <!--
     小车整体外形使用长方体近似，base_link 默认在底盘/车体中心，离地约 0.19m。
     车头方向为 +X，左侧为 +Y，上方为 +Z。IMU/LiDAR 的 xyz 安装量也以 base_link 为参考。
-    这里不额外发布 base_footprint -> base_link，避免后续 odom -> base_link 出现同一 child 多父节点。
+	  TF 链: odom (turn_on_robot) -> base_footprint -> base_link -> imu_link -> lidar_link。
   -->
   <xacro:arg name="prefix" default=""/>
   <xacro:arg name="vehicle_length" default="0.74"/>
@@ -87,6 +87,15 @@
       </geometry>
     </collision>
   </link>
+
+  <link name="$(arg prefix)base_footprint"/>
+
+  <joint name="$(arg prefix)base_footprint_to_base_link" type="fixed">
+    <parent link="$(arg prefix)base_footprint"/>
+    <child link="$(arg prefix)base_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
 
   <joint name="$(arg prefix)base_link_to_imu_link" type="fixed">
     <parent link="$(arg prefix)base_link"/>

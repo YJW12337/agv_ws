@@ -317,7 +317,7 @@ def generate_launch_description():
             default_value="base_link",
             description="高度裁剪参考帧；轮速模式覆盖为 base_footprint。",
         ),
-        DeclareLaunchArgument("local_obstacle_min_height", default_value="-0.14"),
+        DeclareLaunchArgument("local_obstacle_min_height", default_value="0.35"),
         DeclareLaunchArgument("local_obstacle_max_height", default_value="0.56"),
         DeclareLaunchArgument(
             "nav2_tf_wait_timeout_sec",

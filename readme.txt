@@ -3,13 +3,13 @@
 # ============================================================================
 #
 # 两个工作空间:
-#   ~/cleaner/       ← TEASER 定位 + Nav2 导航 (本仓库)
+#   ~/cleaner/       ← TEASER/BEVPlace 定位 + Nav2 导航 (本仓库)
 #   ~/scrubber_ws/   ← 覆盖清扫管线 + AMCL 旧方案
 #
 # 建图 session 数据: ~/cleaner/mapping_sessions/
 #
 # 整体流程:
-#   离线预处理 (一次) → 在线启动 (TEASER+Nav2) → 录边界 → 规划覆盖路径 → 跟随执行
+#   离线建图 (在线SLAM+后处理) → 在线导航 (BEVPlace+TEASER+Nav2) → 覆盖清扫
 # ============================================================================
 
 
@@ -34,107 +34,178 @@ ros2 run keyboard_control keyboard_control
 
 
 # ============================================================================
-# 1. 离线预处理 (build_map 产物的后处理)
+# 1. 离线预处理: 在线 SLAM → 后处理 → 导航可用地图
 # ============================================================================
 #
-# 对 FAST-LIO 在线建图 session 做 7 步后处理, 生成 TEASER 定位 + Nav2 导航所需文件.
-# 每个 session 只需要跑一次.
+# 整个流程分两大阶段:
+#   A. 在线 SLAM 采集 (在机器人上遥控走一遍)
+#   B. 离线后处理 (在工作站上跑, 也可以机器人上跑)
+#
+# 最终产物:
+#   poses_optimized.txt                ← TEASER 关键帧位姿数据库
+#   red_yellow_removed_map.pcd         ← TEASER 全局点云地图
+#   elevation_nav2_static_map.yaml     ← Nav2 静态栅格地图
+#   elevation_nav2_static_map.pgm
+#   bevplace_prepared_accum2/A_all/    ← BEVPlace++ 描述子数据库
 
 source ~/cleaner/install/setup.bash
 cd ~/cleaner
 
-# ----- 完整 7 步流水线 -----
-./src/fastlio_loop_backend/scripts/run_preprocessing.sh mapping_sessions/<session_name>
+# ----------------------------------------------------------------------------
+# A. 在线 SLAM 采集 (在机器人上)
+# ----------------------------------------------------------------------------
+# 启动 FAST-LIO 建图 + 关键帧保存, 手动遥控走遍所有区域.
+ros2 launch fastlio_loop_backend rsairy_fastlio_loop_launch.py \
+  output_dir:=mapping_sessions/2026-XX-XX_XX-XX-XX
 
-# ----- 跳过回环检测 (已有 loop_edges_verified.txt) -----
-./src/fastlio_loop_backend/scripts/run_preprocessing.sh mapping_sessions/<session_name> --skip-loop
+# 走完后 Ctrl+C. 产出:
+#   keyframes/000000.pcd ... 000NNN.pcd   (384 帧左右)
+#   poses_raw.txt                          (原始位姿)
 
-# ----- 跳过回环 + 跳过重建 (已有所有产物, 只补缺) -----
-./src/fastlio_loop_backend/scripts/run_preprocessing.sh mapping_sessions/<session_name> --skip-loop --skip-rebuild
+# ----------------------------------------------------------------------------
+# B. 离线后处理 (8 步, 在工作站上跑)
+# ----------------------------------------------------------------------------
+SESSION=mapping_sessions/2026-XX-XX_XX-XX-XX
 
-# 7 步流水线:
-#   Step 1: map_rebuilder        → raw_map.pcd              (合并所有关键帧)
-#   Step 2: scan_context         → loop_edges_sc.txt        (ScanContext 回环候选)
-#   Step 3: loop_geometric_verifier → loop_edges_verified.txt (GICP 几何验证)
-#   Step 4: pose_graph_optimizer → poses_optimized.txt      (GTSAM 位姿图优化)
-#   Step 5: corrected_map_builder → corrected_map.pcd       (用优化后位姿重建地图)
-#   Step 6: dynamic_map_cleaner  → red_yellow_removed_map.pcd (射线追踪剔除动态点)
-#   Step 7: elevation_map_builder → elevation_nav2_static_map.yaml+pgm (Nav2 栅格图)
+# Step 1: 用原始位姿拼接全局点云
+ros2 launch fastlio_loop_backend map_rebuilder_launch.py \
+  session_dir:=$SESSION \
+  poses_file:=poses_raw.txt \
+  output_pcd:=raw_map.pcd
 
-# 最终产物 (TEASER 定位 + Nav2 导航需要):
-#   red_yellow_removed_map.pcd        ← TEASER 全局点云地图 (18m 半径裁出 target submap)
-#   poses_optimized.txt               ← TEASER 关键帧位姿数据库 (local tracking 查最近帧)
-#   elevation_nav2_static_map.yaml    ← Nav2 静态栅格地图 (global_costmap 订阅)
-#   elevation_nav2_static_map.pgm
+# Step 2: BEVPlace++ 描述子数据库 (全局定位必需)
+# 需要 CUDA PyTorch, 在工作站 GPU 上跑.
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION \
+  --variant A_all
+# 产出: bevplace_prepared_accum2/A_all/
 
-# 每一步独立运行, 已存在的产物默认跳过 (幂等).
+# Step 3: BEVPlace++ 回环检测 + GICP 几何验证 + GTSAM 位姿图优化 (一键)
+ros2 launch fastlio_loop_backend bevplace_offline_loop_launch.py \
+  session_dir:=$SESSION \
+  run_optimizer:=true
+# 产出: poses_optimized.txt + loop_edges_bevplace_A_all_*.txt
+
+# Step 4: 用优化后位姿重建地图
+ros2 launch fastlio_loop_backend corrected_map_builder_launch.py \
+  session_dir:=$SESSION
+# 产出: corrected_map.pcd
+
+# Step 5: 动态物体去除 (射线追踪剔除行人/移动物体)
+ros2 launch fastlio_loop_backend dynamic_map_cleaner_launch.py \
+  session_dir:=$SESSION \
+  poses_file:=poses_optimized.txt \
+  input_pcd:=corrected_map.pcd
+# 产出: red_yellow_removed_map.pcd + voxel_probability_map.pcd + dynamic_voxels.csv
+
+# Step 6: 高程分析 + Nav2 静态栅格地图
+ros2 launch fastlio_loop_backend elevation_map_builder_launch.py \
+  session_dir:=$SESSION \
+  input_pcd:=red_yellow_removed_map.pcd
+# 产出: elevation_nav2_static_map.yaml + elevation_nav2_static_map.pgm
+
+# Step 7 (可选): Raycast 占据栅格 (备用 2D 地图)
+ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py \
+  session_dir:=$SESSION
+# 产出: raycast_occupancy_grid.yaml + raycast_occupancy_grid.pgm
+
+# 完成! 现在可以跑导航了.
 
 
 # ============================================================================
-# 2. 在线启动: TEASER 定位 + Nav2 导航
+# 2. 在线导航: BEVPlace + TEASER 定位 + Nav2
 # ============================================================================
 #
-# 核心架构:
-#   robot_state_publisher → RSAIRY+FAST-LIO → odom_bridge → TEASER → Nav2
+# 定位架构 (2026.08 更新):
+#
+#   BEVPlace++ (ResNet34+NetVLAD, CUDA)
+#     → 全局初始化 (启动时跑一次, 成功后休眠)
+#     → 唤醒条件: TEASER 局部跟踪连续失败
+#     → 输出: 全局定位种子 → verifier (multi-yaw GICP) → TEASER
+#
+#   TEASER (局部跟踪 only, enable_initial_global_search=false)
+#     → 接收 BEVPlace 种子 或 /initialpose 手动初值
+#     → 每 4s 跑一次 small_gicp 局部跟踪
+#     → 连续 3 次失败 → 通知 BEVPlace 唤醒做全局重定位
+#     → 发布 map→odom TF (20Hz 广播, 每 4s GICP 更新)
+#
+#   FAST-LIO (仅去畸变, 里程计已由轮速接管)
+#     → 输入: raw LiDAR + IMU
+#     → 输出: /cloud_registered_body (去畸变点云)
+#     → odom bridge 仅做坐标转换, 不订阅 FAST-LIO odom
+#
+#   轮速里程计 (serial_connect / turn_on_robot)
+#     → 发布 /odom + TF odom→base_footprint
+#     → Nav2 和 TEASER 都从 odom→base_footprint 拿局部运动
 #
 # TF 链:
-#   map →(TEASER, 4s校准/20Hz广播)→ odom →(fastlio_odom_bridge, 100Hz)→ base_link
-#                                                                          → imu_link (URDF)
-#                                                                          → lidar_link (URDF)
+#   map →(TEASER GICP, 4s 校准 / 20Hz 广播)→ odom
+#        →(serial_connect 轮速, 高频)→ base_footprint
+#        →(URDF static)→ base_link →(URDF static)→ imu_link
 #
 # 话题:
-#   /fastlio_nav2/odom       ← Nav2 controller/planner 订阅 (100Hz)
-#   /cloud_registered_imu    ← TEASER 订阅, 去畸变点云 (10Hz)
-#   /scan                    ← pointcloud_to_laserscan 输出 (10Hz, 可选)
-#   /fastlio_nav2/teaser/status ← 定位状态 (String)
+#   /odom                        ← serial_connect 轮速里程计
+#   /cloud_registered_imu        ← FAST-LIO 去畸变 → bridge 坐标转换
+#   /fastlio_nav2/bevplace/status          ← BEVPlace 状态
+#   /fastlio_nav2/bevplace/local_tracking/status  ← TEASER 局部跟踪状态
 
 source ~/cleaner/install/setup.bash
 
 # ----------------------------------------------------------------------------
-# 模式A: 完整模式 (定位 + Nav2 导航 + 动态避障)  [推荐]
+# 模式A: BEVPlace + TEASER + 轮速 odom (默认, 推荐)
 # ----------------------------------------------------------------------------
-# 启动所有模块, 包含 pointcloud_to_laserscan 做动态障碍物检测.
-ros2 launch fastlio_nav2_localization cleaner_bringup_launch.py \
+# BEVPlace 做全局初始化, TEASER 做局部跟踪, 轮速做 odom→base.
+# FAST-LIO 仅去畸变, 里程计由轮速接管.
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
   session_dir:=mapping_sessions/<session_name>
 
-# ----------------------------------------------------------------------------
-# 模式B: 只调试定位 (不启动 Nav2)
-# ----------------------------------------------------------------------------
-# TEASER 定位跑起来后, 在 RViz 看 local_submap / target_submap / aligned_submap 匹配效果.
-ros2 launch fastlio_nav2_localization cleaner_bringup_launch.py \
+# 切回 FAST-LIO odom (如果轮速有问题):
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
   session_dir:=mapping_sessions/<session_name> \
-  start_nav2:=false
+  odom_bridge_enable_odom_input:=true \
+  odom_bridge_publish_tf:=true \
+  odom_bridge_publish_odom:=true \
+  base_frame:=base_link \
+  params_file:=<install>/config/nav2_smac_lattice_diff_params.yaml
 
-# 也可以直接用不带 Nav2 的纯定位 launch:
+# ----------------------------------------------------------------------------
+# 模式B: 纯 TEASER 定位 (不用 BEVPlace, 手动给初值)
+# ----------------------------------------------------------------------------
+# TEASER 全模式: ScanContext + TEASER++ + GICP.
+# 不需要 CUDA/BEVPlace, 适合 Jetson 或纯 CPU 环境.
+ros2 launch fastlio_nav2_localization nav2_teaser_bringup_launch.py \
+  session_dir:=mapping_sessions/<session_name>
+
+# 纯定位 (不启动 Nav2, 调试用):
 ros2 launch fastlio_nav2_localization fastlio_teaser_localization_launch.py \
   session_dir:=mapping_sessions/<session_name>
 
-# ----------------------------------------------------------------------------
-# 模式C: 纯静态地图导航 (不启动动态避障)
-# ----------------------------------------------------------------------------
-# 只依赖 elevation_nav2_static_map, 不使用 /scan + obstacle_layer.
-# 适用于无明显动态障碍物的场景.
-ros2 launch fastlio_nav2_localization cleaner_bringup_launch.py \
-  session_dir:=mapping_sessions/<session_name> \
-  start_obstacle_avoidance:=false
-
-# ----------------------------------------------------------------------------
-# 模式D: Jetson 无 RViz 模式
-# ----------------------------------------------------------------------------
-# 不启动 RViz, 减少 GPU 负载.
-ros2 launch fastlio_nav2_localization cleaner_bringup_launch.py \
-  session_dir:=mapping_sessions/<session_name> \
-  rviz:=false
-
-# Jetson 还可以用专门调过的 teaser 参数 (降低 CPU 负载):
+# Jetson 调优版 (降低线程/点数):
 ros2 launch fastlio_nav2_localization fastlio_teaser_localization_jetson_launch.py \
   session_dir:=mapping_sessions/<session_name>
 
 # ----------------------------------------------------------------------------
-# 模式E: 轮速 odom 模式 (turn_on_robot 提供 /odom)
+# 模式C: 只调试定位 (不启动 Nav2)
 # ----------------------------------------------------------------------------
-# 使用 turn_on_robot 的轮速里程计, FAST-LIO 只提供点云 (不做 odom).
-# Nav2 读取 /odom, 基准帧使用 base_footprint.
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
+  session_dir:=mapping_sessions/<session_name> \
+  start_nav2:=false
+
+# ----------------------------------------------------------------------------
+# 模式D: Jetson / 无 GPU 模式
+# ----------------------------------------------------------------------------
+# 不启动 RViz + 不启动 BEVPlace (用纯 TEASER 定位):
+ros2 launch fastlio_nav2_localization nav2_teaser_bringup_launch.py \
+  session_dir:=mapping_sessions/<session_name> \
+  rviz:=false
+
+# Jetson 调优版:
+ros2 launch fastlio_nav2_localization fastlio_teaser_localization_jetson_launch.py \
+  session_dir:=mapping_sessions/<session_name>
+
+# ----------------------------------------------------------------------------
+# 模式E: 轮速 odom + 纯 TEASER (不用 FAST-LIO odom)
+# ----------------------------------------------------------------------------
 ros2 launch fastlio_nav2_localization nav2_teaser_wheel_odom_bringup_launch.py \
   session_dir:=mapping_sessions/<session_name>
 
@@ -144,12 +215,17 @@ ros2 launch fastlio_nav2_localization nav2_teaser_raw_rslidar_wheel_odom_bringup
 
 # ----------------------------------------------------------------------------
 # 启动后操作:
-#   1. RViz 点击 "2D Pose Estimate" 给初始位姿 (/initialpose)
-#      → TEASER 用此初值切到 LocalTracking, 后续靠 FAST-LIO odom 持续跟踪
-#   2. ros2 topic echo /fastlio_nav2/teaser/status
-#      → 看到 "local_tracking_accepted" 即定位成功
-#   3. RViz 点击 "Nav2 Goal" 发目标点
-#      → 或: ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose "{pose: ...}"
+#   BEVPlace 模式:
+#     1. 等待 ~10 秒, BEVPlace 自动搜索全局位置
+#     2. ros2 topic echo /fastlio_nav2/bevplace/local_tracking/status
+#        → 看到 "local_tracking_accepted" 即定位成功
+#     3. RViz 点击 "Nav2 Goal" 发目标点
+#
+#   纯 TEASER 模式:
+#     1. RViz 点击 "2D Pose Estimate" 给初始位姿 (/initialpose)
+#     2. ros2 topic echo /fastlio_nav2/teaser/status
+#        → 看到 "local_tracking_accepted" 即定位成功
+#     3. RViz 点击 "Nav2 Goal" 发目标点
 # ----------------------------------------------------------------------------
 
 
@@ -158,27 +234,26 @@ ros2 launch fastlio_nav2_localization nav2_teaser_raw_rslidar_wheel_odom_bringup
 # ============================================================================
 #
 # 3 步: 录边界 → 生成覆盖路径 → 纯跟踪执行
-# 以下命令需要 TEASER 定位已跑通 (map 帧存在).
+# 以下命令需要定位已跑通 (map 帧存在).
 
 source ~/scrubber_ws/install/setup.bash
 
 # ----- 3.1 录制边界 (area_recorder) -----
 ros2 launch cover area_recorder_launch.py \
   output_dir:=~/cleaner/mapping_sessions \
-  global_frame:=map              # 必须是 map (TEASER 发布 map→odom 后 map 帧才存在)
+  global_frame:=map
 
 # 服务控制:
 ros2 service call /area_recorder/start       std_srvs/srv/Trigger "{}"   # 开始录制
 # ... 遥控/推 Nav2 Goal 绕区域边界一圈 ...
 ros2 service call /area_recorder/finish      std_srvs/srv/Trigger "{}"   # 结束录制
-# → 保存到 ~/cleaner/mapping_sessions/<session_name>/area_polygon.yaml
+# → 保存到 mapping_sessions/<session_name>/area_polygon.yaml
 
 ros2 service call /area_recorder/pause       std_srvs/srv/Trigger "{}"   # 暂停
 ros2 service call /area_recorder/clear       std_srvs/srv/Trigger "{}"   # 清除重录
 ros2 service call /area_recorder/get_polygon std_srvs/srv/Trigger "{}"   # 查看当前多边形
 
 # ----- 3.2 生成覆盖路径 (coverage_planner) -----
-# 从 area_recorder 输出加载多边形 (推荐):
 ros2 launch cover coverage_planner_launch.py \
   polygon_yaml:=~/cleaner/mapping_sessions/<session_name>/area_polygon.yaml \
   frame_id:=map
@@ -201,8 +276,6 @@ ros2 service call /pure_pursuit_follower/resume       std_srvs/srv/Trigger "{}" 
 ros2 service call /pure_pursuit_follower/stop         std_srvs/srv/Trigger "{}"   # 停止
 
 # → 发布 /cmd_vel → 底盘, 障碍自动急停, 到达终点自动停止
-# → 纯跟踪前视距离 = lookahead_base + lookahead_kv × 当前速度 (自适应)
-# → 订阅 /rslidar_points 做前方障碍物检测 (避障由 follower 自己处理)
 
 
 # ============================================================================
@@ -211,190 +284,186 @@ ros2 service call /pure_pursuit_follower/stop         std_srvs/srv/Trigger "{}" 
 
 source ~/cleaner/install/setup.bash
 
-# TF 树 (验证完整定位链)
-ros2 run tf2_ros tf2_echo map odom              # TEASER 发布的 map→odom (每 4s 校准)
-ros2 run tf2_ros tf2_echo odom base_link        # FAST-LIO odom→base_link (100Hz)
-ros2 run tf2_tools view_frames                  # 生成 frames.pdf 可视化整个 TF 树
+# TF 树
+ros2 run tf2_ros tf2_echo map odom              # TEASER 发布的 map→odom
+ros2 run tf2_ros tf2_echo odom base_footprint   # 轮速 odom→base_footprint
+ros2 run tf2_tools view_frames                  # 生成 frames.pdf 可视化 TF 树
 
 # 话题
-ros2 topic hz /fastlio_nav2/odom                # odom 话题频率 (Nav2 控制器用)
+ros2 topic hz /odom                             # 轮速里程计
 ros2 topic hz /cloud_registered_imu             # 去畸变点云 (TEASER 用)
-ros2 topic hz /scan                             # LaserScan (避障用, 需 start_obstacle_avoidance=true)
 ros2 topic hz /map                              # 静态栅格地图
-ros2 topic echo /fastlio_nav2/teaser/status     # 定位状态文本
-ros2 topic echo /cmd_vel                        # Nav2 速度指令输出
 
-# Lifecycle
+# 定位状态 (二选一, 取决于用的模式)
+ros2 topic echo /fastlio_nav2/bevplace/local_tracking/status   # BEVPlace 模式
+ros2 topic echo /fastlio_nav2/teaser/status                    # 纯 TEASER 模式
+
+# BEVPlace 状态
+ros2 topic echo /fastlio_nav2/bevplace/status
+
+# Nav2
+ros2 topic echo /cmd_vel                        # Nav2 速度指令输出
 ros2 lifecycle get /map_server                  # 应该是 active (state=3)
 
-# 全部 node 列表
+# 全部 node
 ros2 node list
 ros2 node info /teaser_feature_relocalization_node
+ros2 node info /bevplace_relocalization_node
 
 
 # ============================================================================
 # 5. 关键参数速查
 # ============================================================================
 
+# ---- BEVPlace++ 全局定位 ----
+# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/bevplace_relocalization.yaml
+#   relocalization_period_sec: 3.0          定位触发周期 (秒)
+#   enable_hibernate_after_localized: true  定位成功后休眠 (省 GPU)
+#   top_k_candidates: 10                    全局描述子候选数
+#   max_descriptor_distance: 1.0            描述子距离上限
+#   auto_retry_until_localized: true        失败自动重试
+#   verifier_result_timeout_sec: 30.0       验证超时
+#   model: ResNet34 + NetVLAD               (checkpoint: CNN_weight/model_best.pth.tar)
+#   BEV 参数: range=40m, resolution=0.4m, variant=A_all
+
 # ---- TEASER 定位 ----
 # 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/teaser_feature_relocalization.yaml
-#   relocalization_period_sec: 4.0         定位触发周期 (秒)
+#   enable_initial_global_search: false     ← BEVPlace 模式下关闭
+#   enable_local_tracking: true             ← 局部跟踪 (GICP every 4s)
+#   enable_global_recovery_after_local_tracking_lost: true  ← BEVPlace 备份
+#   relocalization_period_sec: 4.0         局部跟踪触发周期 (秒)
 #   local_submap_duration_sec: 3.0         局部子图累积时长
 #   local_submap_radius_m: 18.0            局部子图半径
-#   local_tracking_failure_threshold: 3    局部跟踪连续失败 → 全局恢复
-#   manual_local_tracking_failure_threshold: 12  手动初值模式下的连续失败阈值
-#   max_sc_distance: 0.55                  ScanContext 候选距离上限
-#   top_k_candidates: 20                   ScanContext 召回候选数
-#   teaser_noise_bound_m: 0.45            TEASER++ 噪声界
+#   local_tracking_failure_threshold: 3    连续失败 → GLOBAL_RECOVERY
+#   small_gicp_num_threads: 6              GICP 线程数 (Jetson: 2)
+#   gicp_max_iterations: 64                GICP 迭代次数
+#   gicp_max_correspondence_distance: 1.25 GICP 对应点距离上限
 #   max_fitness_score: 0.30               GICP fitness 上限
-#   max_mean_error_m: 0.35                GICP 平均误差上限
-#   max_rmse_m: 0.50                      GICP RMSE 上限
 #   min_overlap_ratio: 0.40               GICP 重合率下限
 #   max_map_odom_jump_m: 0.6              稳态跳变检测 (米)
-#   recovery_max_map_odom_jump_m: 1.5     恢复模式跳变容忍 (米)
-#   require_initial_confirmation: true    初始定位需连续多帧确认
-#   initial_confirmation_count: 3         需要连续 3 帧确认
 
-# Jetson 调优配置 (更低线程/点数): teaser_feature_relocalization_jetson.yaml
-# Raw rslidar 配置 (无 FAST-LIO 预处理): teaser_feature_relocalization_raw_rslidar.yaml
+# Jetson 调优: teaser_feature_relocalization_jetson.yaml (更少线程/点数)
+
+# ---- FAST-LIO 去畸变 (2026.08 优化) ----
+# 配置文件: ~/cleaner/src/rsairy_to_livox_bridge/config/fastlio_rsairy_livox.yaml
+#   point_filter_num: 10        ← 6→10, 减少输入点
+#   filter_size_surf: 1.2       ← 0.8→1.2, 稀疏体素
+#   filter_size_map: 1.2        ← 0.8→1.2
+#   cube_side_length: 100.0     ← 300→100, 限制 ikd-Tree 体积
+#   det_range: 30.0             ← 60→30, 室内不需要远距离
+#   effect_map_en: false        ← 不发布效果地图
+#   max_iteration: 2            ICP 迭代次数 (不变)
 
 # ---- Nav2 导航 ----
-# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/nav2_cleaner_params.yaml
-#   controller_server:
-#     max_vel_x: 0.15           最大线速度 (m/s)
-#     max_speed_xy: 0.25        速度上界
-#     max_vel_theta: 0.8        最大角速度 (rad/s)
-#     acc_lim_x: 1.0            线加速度 (m/s²)
-#     acc_lim_theta: 1.6        角加速度 (rad/s²)
-#     vx_samples: 20            速度采样数
-#     sim_time: 1.7             前向预测时长 (s)
-#     xy_goal_tolerance: 0.25   到达精度 (m)
-#     yaw_goal_tolerance: 0.25  朝向精度 (rad)
-#   local_costmap:
-#     width/height: 5           局部窗口 5m×5m
-#     resolution: 0.05          分辨率 5cm
-#     robot_radius: 0.35        机器人半径 35cm
-#     obstacle_layer:
-#       topic: /scan              障碍物数据源
-#       max_obstacle_height: 0.35 障碍高度上限 (与 laserscan 对齐)
-#       min_obstacle_height: 0.05 障碍高度下限 (过滤地面)
-#       obstacle_max_range: 12.0  障碍标记距离
-#       clearing: true            障碍消失后清除
-#       marking: true             新障碍出现时标记
-#     inflation_radius: 0.55    膨胀半径 55cm
+# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/nav2_teaser_wheel_odom_params.yaml
+#   robot_base_frame: base_footprint       ← 轮速模式
+#   odom_topic: /odom
+#   controller: DWB (默认) 或 RPP / MPPI
 
-# 轮速 odom 用: nav2_teaser_wheel_odom_params.yaml (odom_topic=/odom, base_frame=base_footprint)
-
-# ---- 点云转 LaserScan ----
-# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/pointcloud_to_laserscan.yaml
-#   target_frame: base_link         输出坐标系
-#   min_height: 0.05 / max_height: 0.35  高度截取 (仅机器人碰撞高度)
-#   angle_increment: 0.0174533      ≈1° 分辨率 (360 个射线)
-#   range_min: 0.3 / max: 15.0      有效测距范围
+# 其他 Nav2 参数文件:
+#   nav2_smac_lattice_diff_params.yaml  ← SmacLattice + RPP (FAST-LIO odom)
+#   nav2_smac_lattice_dwb_params.yaml   ← SmacLattice + DWB (FAST-LIO odom)
+#   nav2_smac_lattice_mppi_params.yaml  ← SmacLattice + MPPI (FAST-LIO odom)
+#   nav2_teaser_params.yaml             ← Navfn + RPP (FAST-LIO odom)
 
 # ---- 底盘 (turn_on_robot) ----
 # 源码: ~/cleaner/src/turn_on_robot/src/serial_connect.cpp
-#   Wheel_distance  = 0.544m        轮间距
-#   Wheel_Diameter  = 0.21m         轮径
-#   Motor_Gear_Ratio = 20           减速比
-#   Motor_Pole_Pair  = 5            极对数
-#   GAIN = 1000                     占空比增益
+#   Wheel_Distance  = 0.544m            轮间距
+#   Wheel_Diameter  = 0.21m             轮径
+#   Motor_Gear_Ratio = 20               减速比
+#   Motor_Pole_Pair  = 5                极对数
+#   ERPM → speed: wheel_rpm = ERPM / 100
+#                  wheel_mps = wheel_rpm × (π × 0.21) / 60
+
+# ---- odom bridge ----
+# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/fastlio_odom_bridge.yaml
+#   enable_odom_input: false     ← 轮速模式 (不订阅 FAST-LIO /Odometry)
+#   publish_tf: false            ← 轮速模式 (serial_connect 已发布 odom→base_footprint)
+#   publish_odom: false          ← 轮速模式 (serial_connect 已发布 /odom)
+#   republish_body_cloud: true   ← 坐标转换后发布 /cloud_registered_imu
 
 # ---- 覆盖清扫 ----
-# area_recorder:
-#   output_dir         输出根目录
-#   global_frame       参考帧 (TEASER=map)
-#   session_name       会话名 (空=自动匹配最新)
-#   min_point_distance 采样间距 (m), 默认 0.1
-#
 # coverage_planner:
-#   polygon_yaml       边界文件 (area_recorder 输出)
-#   frame_id           发布坐标系 (map)
-#   coverage_width     覆盖宽度 (m), 默认 0.55
-#   swath_angle        扫线角度 (度), 负值=自动最优
-#   turn_type          转弯类型: dubins / reeds_shepp
-#
+#   coverage_width: 0.55    覆盖宽度 (m)
+#   swath_angle: -1.0       扫线角度 (度), 负值=自动最优
+#   turn_type: dubins       转弯类型
 # pure_pursuit_follower:
-#   lookahead_base     基础前视距离 (m)
-#   lookahead_kv       速度比例系数 (前视距离随速度增大)
-#   max_speed          最大线速度 (m/s), 默认 0.5
-#   max_angular_speed  最大角速度 (rad/s), 默认 1.0
-#   obstacle_stop_dist 障碍检测停止距离 (m)
+#   lookahead_base          基础前视距离 (m)
+#   max_speed: 0.5          最大线速度 (m/s)
+#   obstacle_stop_dist      障碍检测停止距离 (m)
 
 
 # ============================================================================
-# 补充: AMCL 定位链路 (scrubber_ws 旧方案, 不用 FAST-LIO odom)
+# 6. 备选: AMCL 定位链路 (scrubber_ws 旧方案)
 # ============================================================================
 #
-# 此链路使用:
+# 使用:
 #   - turn_on_robot 轮速 odom (/odom, odom→base_footprint)
 #   - rslidar_sdk 原生点云 → pointcloud_to_laserscan → /scan
 #   - AMCL 粒子滤波定位 (2D, 2000 粒子)
 #   - Nav2 导航
 #
-# 与 TEASER 方案的区别:
+# 与 TEASER/BEVPlace 方案的区别:
 #   - AMCL 是 2D 概率定位 (x, y, yaw), TEASER 是 3D 优化定位 (6DoF)
 #   - AMCL 需要 /scan (LaserScan), TEASER 需要点云 (PointCloud2)
 #   - AMCL 轻量但无法处理坡度/6DoF 位姿, TEASER 重但精确
+#   - BEVPlace 全局定位比 AMCL global_localization 更可靠 (深度学习 vs 粒子散布)
 
 source ~/scrubber_ws/install/setup.bash
 
-# 终端1: 雷达桥接 + FAST-LIO (提供点云, 不用其 odom)
+# 终端1: 雷达桥接 + FAST-LIO (提供点云)
 ros2 launch rsairy_to_livox_bridge rsairy_fastlio_bridge_launch.py rviz:=false
 
-# 终端2: 点云 → LaserScan (/rslidar_points → /scan)
+# 终端2: 点云 → LaserScan
 ros2 launch rsairy_to_livox_bridge pointcloud_to_laserscan_launch.py
 
-# 终端3: Nav2 完整导航 (AMCL + 地图服务 + 导航栈 + RViz)
+# 终端3: Nav2 (AMCL + 地图 + 导航 + RViz)
 ros2 launch cover navigation_launch.py \
   map_yaml:=~/cleaner/mapping_sessions/<session_name>/elevation_nav2_static_map.yaml
 
-# 一键启动 (覆盖 odometry + 传感器 + Nav2):
+# 一键启动:
 ros2 launch cover bringup_all_launch.py \
   map_yaml:=~/cleaner/mapping_sessions/<session_name>/elevation_nav2_static_map.yaml
 
 
 # ============================================================================
-# 可用 launch 文件索引
+# 7. 可用 launch 文件索引
 # ============================================================================
 #
+# ~/cleaner/src/fastlio_nav2_bringup/launch/
+#   nav2_bevplace_navigation.launch.py           ← ★ 主入口 (BEVPlace+TEASER+Nav2)
+#
 # ~/cleaner/src/fastlio_nav2_localization/launch/
-#   cleaner_bringup_launch.py                        ← 主入口 (TEASER+Nav2+避障)
-#   nav2_teaser_bringup_launch.py                    ← TEASER+Nav2 (无避障, 原版)
-#   nav2_teaser_wheel_odom_bringup_launch.py           ← 轮速 odom + FAST-LIO 点云
-#   nav2_teaser_raw_rslidar_wheel_odom_bringup_launch.py ← raw rslidar + 轮速 odom
-#   fastlio_teaser_localization_launch.py              ← 纯定位 (无 Nav2)
-#   fastlio_teaser_localization_jetson_launch.py       ← Jetson 调优纯定位
-#   pcd_relocalization_launch.py                       ← PCD GICP/NDT 定位 (备选)
-#   teaser_feature_relocalization_launch.py            ← TEASER 定位单节点
-#   fastlio_odom_bridge_launch.py                      ← odom 桥接单节点
+#   nav2_bevplace_bringup_launch.py              ← BEVPlace+TEASER 定位链
+#   nav2_teaser_bringup_launch.py                ← 纯 TEASER+Nav2 (无 BEVPlace)
+#   nav2_teaser_wheel_odom_bringup_launch.py       ← TEASER + 轮速 odom
+#   nav2_teaser_raw_rslidar_wheel_odom_bringup_launch.py ← raw LiDAR + 轮速
+#   fastlio_teaser_localization_launch.py          ← 纯定位 (无 Nav2)
+#   fastlio_teaser_localization_jetson_launch.py   ← Jetson 调优纯定位
+#   pcd_relocalization_launch.py                   ← PCD GICP/NDT 定位 (备选)
+#   teaser_feature_relocalization_launch.py        ← TEASER 单节点
+#   fastlio_odom_bridge_launch.py                  ← odom 桥接单节点
+#   raycast_occupancy_grid_launch.py               ← Raycast 占据栅格生成
+#   bevplace_relocalization_launch.py              ← BEVPlace 定位单节点
 #
 # ~/cleaner/src/fastlio_loop_backend/launch/
-#   rsairy_fastlio_loop_launch.py                    ← 在线建图+回环
-#   map_rebuilder_launch.py                          ← Step 1: 重建原始地图
-#   corrected_map_builder_launch.py                  ← Step 5: 校正后地图
-#   dynamic_map_cleaner_launch.py                    ← Step 6: 动态点清理
-#   elevation_map_builder_launch.py                  ← Step 7: 高程+Nav2栅格
-#   loop_geometric_verifier_launch.py                ← Step 3: GICP 几何验证
-#   pose_graph_optimizer_offline_launch.py           ← Step 4: GTSAM 位姿优化
-#   offline_keyframe_replayer_launch.py              ← 离线轨迹回放+RViz
+#   rsairy_fastlio_loop_launch.py                ← 在线建图+回环
+#   bevplace_offline_loop_launch.py              ← BEVPlace 回环+验证+优化 (一键)
+#   map_rebuilder_launch.py                      ← 地图重建 (Step 1)
+#   corrected_map_builder_launch.py              ← 校正地图 (Step 4)
+#   dynamic_map_cleaner_launch.py                ← 动态点清理 (Step 5)
+#   elevation_map_builder_launch.py              ← 高程+Nav2 栅格 (Step 6)
+#   pose_graph_optimizer_offline_launch.py       ← GTSAM 位姿优化
+#   loop_geometric_verifier_launch.py            ← GICP 几何验证
+#   offline_keyframe_replayer_launch.py          ← 离线轨迹回放+RViz
 #
 # ~/scrubber_ws/src/cover/launch/
-#   area_recorder_launch.py                          ← 边界录制
-#   coverage_planner_launch.py                       ← 覆盖路径生成
-#   pure_pursuit_follower_launch.py                  ← 纯跟踪执行
-#   navigation_launch.py                             ← AMCL+Nav2 导航
-#   bringup_all_launch.py                            ← odom+传感器+Nav2 一键启动
-#   odometry_launch.py                               ← robot_state_publisher + turn_on_robot
-#   sensors_launch.py                                ← LiDAR + pointcloud_to_laserscan
+#   area_recorder_launch.py                      ← 边界录制
+#   coverage_planner_launch.py                   ← 覆盖路径生成
+#   pure_pursuit_follower_launch.py              ← 纯跟踪执行
+#   navigation_launch.py                         ← AMCL+Nav2 导航
+#   bringup_all_launch.py                        ← odom+传感器+Nav2 一键启动
 
 SESSION=mapping_sessions/2026-07-18_14-39-09
-
-# DWB（局部重规划绕行，现在默认）
 ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
-session_dir:=$SESSION
-
-# RPP（纯追踪+碰撞停车，旧版本）
-ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
-  params_file:=/home/yu/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/nav2_smac_lattice_diff_params.yaml
-
+  session_dir:=$SESSION

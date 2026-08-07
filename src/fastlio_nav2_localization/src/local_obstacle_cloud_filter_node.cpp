@@ -99,8 +99,8 @@ public:
     height_reference_frame_ =
       declare_parameter<std::string>("height_reference_frame", "base_link");
 
-    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", -0.14);
-    max_obstacle_height_ = declare_parameter<double>("max_obstacle_height", 0.56);
+    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", 0.35);
+    max_obstacle_height_ = declare_parameter<double>("max_obstacle_height", 0.60);
     obstacle_min_range_ = declare_parameter<double>("obstacle_min_range", 0.50);
     obstacle_max_range_ = declare_parameter<double>("obstacle_max_range", 3.00);
     raytrace_min_range_ = declare_parameter<double>("raytrace_min_range", 0.50);
@@ -293,11 +293,10 @@ private:
 
         const Eigen::Vector3d reference = reference_t_source * source;
 
-        // 清障云保留完整高度范围，用背景/地面端点射线清除已经移走的动态障碍。
-        const auto clearing_key = make_voxel_key(reference, clearing_voxel_size_);
-        if (clearing_voxels.insert(clearing_key).second) {
-          clearing_points.push_back(source_point);
-        }
+        // 清障云不降采样，保留全部点供 Nav2 VoxelLayer raytracing
+        // 完整清除传感器射线穿过的 voxel。降采样会导致射线覆盖率不足，
+        // 大量栅格只被 marking 不被 clearing，造成"看到的地方全是障碍"。
+        clearing_points.push_back(source_point);
 
         // ---- 车身包围盒过滤 (base_link 坐标系) ----
         if (robot_body_filter_enabled_ && have_base_tf) {
