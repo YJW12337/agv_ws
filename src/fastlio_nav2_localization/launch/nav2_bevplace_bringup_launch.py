@@ -9,7 +9,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogI
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -31,6 +31,7 @@ def generate_launch_description():
     checkpoint = LaunchConfiguration("checkpoint")
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_nav2 = LaunchConfiguration("start_nav2")
+    start_nav2_navigation = LaunchConfiguration("start_nav2_navigation")
     nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
@@ -45,12 +46,21 @@ def generate_launch_description():
     rviz_config = LaunchConfiguration("rviz_config")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
 
+    # 条件: 启动完整 Nav2 (map_server + navigation) 且启用 RViz → 等 lifecycle → 开 RViz
+    nav2_full_and_rviz_expr = PythonExpression([
+        "'", start_nav2, "' == 'true' and '", start_nav2_navigation, "' == 'true' and '", bevplace_rviz, "' == 'true'",
+    ])
+    # 条件: 精简模式 (无 Nav2 navigation) 或最少模式 (无 Nav2) 且启用 RViz → 直接开 RViz
+    rviz_without_nav2_lifecycle_expr = PythonExpression([
+        "'", bevplace_rviz, "' == 'true' and not ('", start_nav2, "' == 'true' and '", start_nav2_navigation, "' == 'true')",
+    ])
+
     nav2_lifecycle_gate = Node(
         package="fastlio_nav2_localization",
         executable="wait_for_nav2_lifecycle_ready_node.py",
         name="wait_for_nav2_lifecycle_ready",
         output="screen",
-        condition=IfCondition(bevplace_rviz),
+        condition=IfCondition(nav2_full_and_rviz_expr),
     )
     bevplace_rviz_action = Node(
         package="rviz2",
@@ -63,7 +73,21 @@ def generate_launch_description():
             "LIBGL_ALWAYS_SOFTWARE": "0",
             "OGRE_RTT_MODE": "FBO",
         },
-        condition=IfCondition(bevplace_rviz),
+        condition=IfCondition(nav2_full_and_rviz_expr),
+    )
+    # Nav2 navigation 未全开时，RViz 直接启动，无需等 lifecycle
+    bevplace_rviz_direct = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="fastlio_nav2_bevplace_nav2_rviz",
+        arguments=["-d", rviz_config],
+        output="screen",
+        additional_env={
+            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+            "LIBGL_ALWAYS_SOFTWARE": "0",
+            "OGRE_RTT_MODE": "FBO",
+        },
+        condition=IfCondition(rviz_without_nav2_lifecycle_expr),
     )
 
     def start_rviz_after_nav2(event, _context):
@@ -74,7 +98,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             "session_dir",
-            default_value="mapping_sessions/2026-07-13",
+            default_value="mapping_sessions/2026-07-18_14-39-09",
             description="包含 A_all descriptor、全局 PCD 和 Nav2 栅格图的 mapping session。",
         ),
         DeclareLaunchArgument(
@@ -124,6 +148,11 @@ def generate_launch_description():
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument("start_nav2", default_value="true"),
         DeclareLaunchArgument(
+            "start_nav2_navigation",
+            default_value="true",
+            description="在 map_server 基础上启动 Nav2 navigation 全栈。false=精简模式仅保留栅格地图。",
+        ),
+        DeclareLaunchArgument(
             "nav2_tf_wait_timeout_sec",
             default_value="60.0",
             description="等待 map/odom->base_link 完整 TF 链稳定后再启动 Nav2 navigation。",
@@ -132,8 +161,8 @@ def generate_launch_description():
         DeclareLaunchArgument("nav2_tf_max_age_sec", default_value="0.3"),
         DeclareLaunchArgument(
             "start_local_tracking",
-            default_value="true",
-            description="BEVPlace 或人工初值成功后，启动 poses_optimized + odom prior + GICP 局部跟踪。",
+            default_value="false",
+            description="方案一：BEVPlace verifier 直接发布 map->odom，默认关闭 TEASER 局部跟踪。",
         ),
         DeclareLaunchArgument(
             "odom_bridge_enable_odom_input",
@@ -187,6 +216,7 @@ def generate_launch_description():
                 "start_fastlio": start_fastlio,
                 "start_teaser": "false",
                 "start_nav2": start_nav2,
+                "start_nav2_navigation": start_nav2_navigation,
                 "nav2_tf_wait_timeout_sec": nav2_tf_wait_timeout_sec,
                 "nav2_tf_stable_samples": nav2_tf_stable_samples,
                 "nav2_tf_max_age_sec": nav2_tf_max_age_sec,
@@ -231,10 +261,10 @@ def generate_launch_description():
                 {
                     "session_dir": session_dir,
                     "registration_backend": "small_gicp",
-                    # verifier 只验证 BEVPlace 全局候选并发布种子，不与局部跟踪节点争抢 map->odom。
-                    "publish_map_to_odom": False,
+                    # 方案一：verifier 直接发布 map->odom TF，不再经过 TEASER 局部跟踪。
+                    "publish_map_to_odom": True,
                     "enable_manual_initial_pose": False,
-                    "publish_localization_seed": True,
+                    "publish_localization_seed": False,
                     "localization_seed_topic": "/fastlio_nav2/bevplace/local_tracking_seed",
                 },
             ],
@@ -269,6 +299,7 @@ def generate_launch_description():
             ],
             condition=IfCondition(start_local_tracking),
         ),
+        bevplace_rviz_direct,
         nav2_lifecycle_gate,
         RegisterEventHandler(
             OnProcessExit(

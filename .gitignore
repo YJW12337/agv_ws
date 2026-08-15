@@ -17,6 +17,12 @@ __pycache__/
 .vscode/
 .idea/
 
+# Claude Code 配置
+.claude/
+
+# 临时备份文件
+*.bak_*
+
 # 编译中间文件
 *.o
 *.a

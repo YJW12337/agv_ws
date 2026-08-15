@@ -13,13 +13,14 @@ teaser_feature_relocalization_node:
     tf_lookup_timeout_sec: 0.10
     use_latest_tf_on_extrapolation: true
 
-    # FAST-LIO2 已经连续输出 odom->lidar/base；这里累计 2~4 秒形成当前局部云。
+    # FAST-LIO2 已经连续输出 odom->lidar/base；这里累计 1 秒形成当前局部云。
+    # 缩短累积窗口以减小轮速 odom 漂移对子图扭曲的影响。
     # LOCAL_TRACKING 成功后默认信任 odom 连续性，只按 relocalization_period_sec 用最新 odom prior 再做一次局部校正。
-    min_accumulated_frames: 3
-    max_accumulated_frames: 20
-    local_submap_duration_sec: 3.0
-    local_submap_radius_m: 18.0
-    local_submap_voxel_leaf_size: 0.25
+    min_accumulated_frames: 2
+    max_accumulated_frames: 8
+    local_submap_duration_sec: 1.0
+    local_submap_radius_m: 12.0
+    local_submap_voxel_leaf_size: 0.17
     # 定位侧入口均衡点云：保留更多近中距离结构，再用 voxel/max_points 控制上限。
     input_cloud_point_filter_num: 1
     input_cloud_voxel_leaf_size: 0.12
@@ -30,7 +31,7 @@ teaser_feature_relocalization_node:
     enable_input_cloud_z_filter: true
     input_cloud_min_z_m: -3.5
     input_cloud_max_z_m: 5.0
-    relocalization_period_sec: 4.0
+    relocalization_period_sec: 2.0
     map_odom_publish_period_sec: 0.05
 
     # 状态机：
@@ -42,11 +43,11 @@ teaser_feature_relocalization_node:
     enable_initial_global_search: false
     local_tracking_search_radius_m: 12.0
     local_tracking_max_yaw_diff_deg: 90.0
-    local_tracking_max_candidates: 8
-    local_tracking_failure_threshold: 3
+    local_tracking_max_candidates: 12
+    local_tracking_failure_threshold: 8
     # 手动初值是用户明确给出的 prior，比自动跟踪更有耐心；
     # 若 enable_global_recovery_after_local_tracking_lost=false，失败到阈值后也不进自动模式，只等待新的 odom prior。
-    manual_local_tracking_failure_threshold: 12
+    manual_local_tracking_failure_threshold: 24
     enable_global_recovery_after_local_tracking_lost: true
 
     # RViz/Nav2 初值接口。/initialpose 可随时覆盖当前结果并进入手动初值局部跟踪。
@@ -112,13 +113,13 @@ teaser_feature_relocalization_node:
 
     # TEASER++ 粗位姿。max_clique 用启发式和短时间限制，避免 top-K 候选时单次过慢。
     teaser_noise_bound_m: 0.45
-    teaser_rotation_max_iterations: 100
+    teaser_rotation_max_iterations: 200
     teaser_rotation_gnc_factor: 1.4
     teaser_rotation_cost_threshold: 0.000001
-    teaser_max_clique_time_limit_sec: 0.25
+    teaser_max_clique_time_limit_sec: 0.50
     # PCL FPFH 最近邻对应启用双向一致性检查；TEASER++ 只负责鲁棒粗位姿求解。
     teaser_use_crosscheck: true
-    min_teaser_correspondences: 20
+    min_teaser_correspondences: 15
 
     # GICP 精修预处理。偏精定位：保留更细点云，收窄高度和对应搜索，减少错误结构牵引。
     registration_voxel_leaf_size: 0.25
@@ -128,28 +129,28 @@ teaser_feature_relocalization_node:
     enable_registration_z_filter: true
     registration_min_z_m: -0.6
     registration_max_z_m: 2.0
-    gicp_max_iterations: 64
-    gicp_max_correspondence_distance: 1.25
-    gicp_transformation_epsilon: 0.00005
-    gicp_euclidean_fitness_epsilon: 0.00005
+    gicp_max_iterations: 100
+    gicp_max_correspondence_distance: 0.80
+    gicp_transformation_epsilon: 0.00001
+    gicp_euclidean_fitness_epsilon: 0.00001
     small_gicp_num_threads: 6
     small_gicp_correspondence_randomness: 20
     small_gicp_rotation_epsilon: 0.00005
     # 全局重定位仍允许由综合质量门槛认证；稳态局部跟踪必须明确收敛，避免未收敛结果改写 map->odom。
     require_gicp_convergence: false
-    local_tracking_require_gicp_convergence: true
+    local_tracking_require_gicp_convergence: false
 
-    # 匹配质量门槛。当前使用偏严格值：宁可拒绝可疑结果，也不轻易发布漂移位姿。
+    # 匹配质量门槛。与 BEVPlace small_gicp 验证通过范围对齐（fitness 0.33~0.52）。
     fitness_score_max_range: 2.0
-    max_fitness_score: 0.30
+    max_fitness_score: 0.55
     # GICP 后的基础误差门槛：mean/rmse/p90 都是 source->target 最近邻误差，单位 m。
-    max_mean_error_m: 0.35
-    max_rmse_m: 0.50
-    max_p90_error_m: 0.80
+    max_mean_error_m: 0.45
+    max_rmse_m: 0.60
+    max_p90_error_m: 0.90
     # LOCAL_TRACKING 用 source->target overlap 过门槛；GLOBAL 用双向 overlap 较小值过门槛。
     overlap_distance_m: 0.50
-    min_overlap_ratio: 0.40
-    min_inlier_ratio: 0.60
+    min_overlap_ratio: 0.35
+    min_inlier_ratio: 0.50
     # 候选唯一性：多个候选都通过 GICP 时，top1 分数必须明显好于 top2 才允许发布。
     enable_candidate_uniqueness_check: true
     min_candidate_score_margin: 5.0

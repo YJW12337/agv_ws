@@ -1,0 +1,486 @@
+//=============================================================================
+// path_recorder_node.cpp — 人工驾驶路径录制器 ("示教"阶段)
+//
+// 自动检测 /cmd_vel 上的人工控制指令 (keyboard / joystick),
+// 从 TF (map→base_footprint) 采样机器人位姿, 保存为 YAML 路径文件.
+//
+// 自动检测逻辑:
+//   - 收到非零 /cmd_vel → 自动开始录制
+//   - /cmd_vel 持续为 0 超过 idle_timeout → 自动停止并保存
+//
+// 服务 (兼容手动控制):
+//   /path_recorder/start      开始录制
+//   /path_recorder/pause      暂停 / 继续
+//   /path_recorder/finish     结束 → 简化 → 保存 YAML → 发布 Path
+//   /path_recorder/clear      清除
+//   /path_recorder/get_path   返回已保存的路径 (JSON)
+//
+// 发布:
+//   ~/track      (nav_msgs::Path)                录制轨迹实时显示
+//   ~/saved_path (nav_msgs::Path)                最终保存的路径
+//=============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+#include <dirent.h>
+
+#include <rclcpp/rclcpp.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+
+// ==================================================================
+// 工具函数
+// ==================================================================
+struct Vec2d { double x, y; };
+
+inline double dist_sq(const Vec2d& a, const Vec2d& b) {
+  double dx = a.x - b.x, dy = a.y - b.y;
+  return dx * dx + dy * dy;
+}
+inline double dist(const Vec2d& a, const Vec2d& b) {
+  return std::hypot(a.x - b.x, a.y - b.y);
+}
+
+inline double quat_to_yaw(double x, double y, double z, double w) {
+  return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+}
+
+static std::string timestamp_str() {
+  auto t = std::time(nullptr);
+  std::tm tm;
+  localtime_r(&t, &tm);
+  std::ostringstream ss;
+  ss << std::put_time(&tm, "%Y-%m-%d_%H-%M-%S");
+  return ss.str();
+}
+
+static std::string latest_session_dir(const std::string& root) {
+  std::string latest;
+  time_t latest_mtime = 0;
+  DIR* dir = opendir(root.c_str());
+  if (!dir) return "";
+  struct dirent* entry;
+  while ((entry = readdir(dir)) != nullptr) {
+    std::string name(entry->d_name);
+    if (name == "." || name == "..") continue;
+    std::string full = root + "/" + name;
+    struct stat st;
+    if (stat(full.c_str(), &st) != 0) continue;
+    if (!S_ISDIR(st.st_mode)) continue;
+    if (st.st_mtime > latest_mtime) {
+      latest_mtime = st.st_mtime;
+      latest = name;
+    }
+  }
+  closedir(dir);
+  return latest;
+}
+
+// ==================================================================
+// Douglas-Peucker 路径简化
+// ==================================================================
+static std::vector<Vec2d> dp_simplify(const std::vector<Vec2d>& pts,
+                                       double epsilon, int lo, int hi) {
+  if (hi - lo <= 1) return {pts[lo], pts[hi]};
+
+  double max_d2 = 0.0;
+  int    max_i  = lo;
+  double x0 = pts[lo].x, y0 = pts[lo].y;
+  double x1 = pts[hi].x, y1 = pts[hi].y;
+  double dx = x1 - x0, dy = y1 - y0;
+  double len2 = dx * dx + dy * dy;
+
+  for (int i = lo + 1; i < hi; ++i) {
+    double d2;
+    if (len2 < 1e-12) {
+      d2 = dist_sq(pts[i], pts[lo]);
+    } else {
+      double t = std::max(0.0, std::min(1.0,
+        ((pts[i].x - x0) * dx + (pts[i].y - y0) * dy) / len2));
+      double px = x0 + t * dx, py = y0 + t * dy;
+      d2 = dist_sq(pts[i], {px, py});
+    }
+    if (d2 > max_d2) { max_d2 = d2; max_i = i; }
+  }
+
+  if (max_d2 > epsilon * epsilon) {
+    auto left  = dp_simplify(pts, epsilon, lo, max_i);
+    auto right = dp_simplify(pts, epsilon, max_i, hi);
+    left.pop_back();
+    left.insert(left.end(), right.begin(), right.end());
+    return left;
+  }
+  return {pts[lo], pts[hi]};
+}
+
+// ==================================================================
+// PathRecorderNode
+// ==================================================================
+class PathRecorderNode : public rclcpp::Node {
+public:
+  struct Pose { double x, y, yaw; double t; };
+
+  PathRecorderNode() : Node("path_recorder") {
+    // ---- 参数 ----
+    robot_frame_  = declare_parameter<std::string>("robot_frame", "base_footprint");
+    global_frame_ = declare_parameter<std::string>("global_frame", "map");
+    min_dist_     = declare_parameter<double>("min_point_distance", 0.05);
+    record_rate_  = declare_parameter<double>("record_rate", 10.0);
+    output_root_  = declare_parameter<std::string>(
+        "output_dir", std::string(getenv("HOME") ? getenv("HOME") : ".") + "/cleaner/mapping_sessions");
+    // 展开路径开头的 ~ 和 $HOME
+    if (!output_root_.empty() && output_root_[0] == '~') {
+      const char* home = getenv("HOME");
+      if (home) output_root_ = std::string(home) + output_root_.substr(1);
+    }
+    session_name_ = declare_parameter<std::string>("session_name", "");
+    epsilon_      = declare_parameter<double>("simplify_epsilon", 0.02);
+    idle_timeout_ = declare_parameter<double>("idle_timeout", 3.0);
+    auto_record_  = declare_parameter<bool>("auto_record", true);
+
+    // ---- TF ----
+    tf_buffer_   = std::make_unique<tf2_ros::Buffer>(get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+    // ---- pub ----
+    track_pub_      = create_publisher<nav_msgs::msg::Path>("~/track", 10);
+    saved_path_pub_ = create_publisher<nav_msgs::msg::Path>("~/saved_path", 10);
+
+    // ---- sub (cmd_vel 自动检测) ----
+    if (auto_record_) {
+      cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+          "cmd_vel", 10,
+          std::bind(&PathRecorderNode::cmd_vel_cb, this, std::placeholders::_1));
+      RCLCPP_INFO(get_logger(), "自动录制模式: 监控 /cmd_vel");
+    }
+
+    // ---- srv ----
+    using std::placeholders::_1; using std::placeholders::_2;
+    srv_start_       = create_service<std_srvs::srv::Trigger>("~/start",
+                         std::bind(&PathRecorderNode::start_cb, this, _1, _2));
+    srv_pause_toggle_= create_service<std_srvs::srv::Trigger>("~/pause",
+                         std::bind(&PathRecorderNode::pause_toggle_cb, this, _1, _2));
+    srv_finish_      = create_service<std_srvs::srv::Trigger>("~/finish",
+                         std::bind(&PathRecorderNode::finish_cb, this, _1, _2));
+    srv_clear_       = create_service<std_srvs::srv::Trigger>("~/clear",
+                         std::bind(&PathRecorderNode::clear_cb, this, _1, _2));
+    srv_get_path_    = create_service<std_srvs::srv::Trigger>("~/get_path",
+                         std::bind(&PathRecorderNode::get_path_cb, this, _1, _2));
+
+    // ---- timer ----
+    int ms = static_cast<int>(1000.0 / record_rate_);
+    timer_ = create_wall_timer(std::chrono::milliseconds(ms),
+                               std::bind(&PathRecorderNode::record_loop, this));
+
+    RCLCPP_INFO(get_logger(),
+      "PathRecorder 就绪 — %s, /path_recorder/start 手动开始",
+      auto_record_ ? "自动检测 cmd_vel" : "纯手动模式");
+  }
+
+private:
+  // ======================== cmd_vel 回调 (自动检测) ========================
+  void cmd_vel_cb(const geometry_msgs::msg::Twist::SharedPtr msg) {
+    if (!auto_record_) return;
+
+    bool moving = std::abs(msg->linear.x) > 0.01 ||
+                  std::abs(msg->angular.z) > 0.01;
+
+    if (moving) {
+      last_cmd_vel_time_ = now();
+      if (!recording_ && !finished_) {
+        // 检测到运动, 自动开始
+        points_.clear();
+        recording_ = true;
+        paused_    = false;
+        finished_  = false;
+        RCLCPP_INFO(get_logger(), "🔴 自动检测到人工控制 — 开始录制");
+      }
+    }
+  }
+
+  // ======================== 服务回调 ========================
+  void start_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
+                std_srvs::srv::Trigger::Response::SharedPtr res) {
+    points_.clear();
+    recording_ = true;
+    paused_    = false;
+    finished_  = false;
+    last_cmd_vel_time_ = now();  // 防止被 idle 检测立即停止
+    RCLCPP_INFO(get_logger(), "🔴 手动开始录制 — 请驾驶机器人");
+    res->success = true; res->message = "开始录制";
+  }
+
+  void pause_toggle_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
+                       std_srvs::srv::Trigger::Response::SharedPtr res) {
+    if (!recording_) {
+      res->success = false; res->message = "未在录制中"; return;
+    }
+    paused_ = !paused_;
+    RCLCPP_INFO(get_logger(), "%s (%zu 点)", paused_ ? "⏸ 暂停" : "▶ 继续", points_.size());
+    res->success = true;
+    res->message = paused_ ? "已暂停" : "已继续";
+  }
+
+  void finish_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
+                 std_srvs::srv::Trigger::Response::SharedPtr res) {
+    if (points_.size() < 2) {
+      recording_ = false;
+      finished_  = true;
+      res->success = false;
+      res->message = "点数不足 (" + std::to_string(points_.size()) + " < 2)";
+      return;
+    }
+    recording_ = false;
+    finished_  = true;
+    res->success = do_finish(res->message);
+  }
+
+  void clear_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
+                std_srvs::srv::Trigger::Response::SharedPtr res) {
+    recording_ = false; paused_ = false; finished_ = false;
+    points_.clear(); simplified_.clear();
+    last_cmd_vel_time_ = rclcpp::Time(0);
+    RCLCPP_INFO(get_logger(), "🗑 已清除");
+    res->success = true; res->message = "已清除";
+  }
+
+  void get_path_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
+                   std_srvs::srv::Trigger::Response::SharedPtr res) {
+    const auto& pts = simplified_.empty() ? points_ : simplified_;
+    if (pts.size() < 2) {
+      res->success = false; res->message = "点数 " + std::to_string(pts.size()) + " < 2";
+      return;
+    }
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(3);
+    ss << "{\"poses\":[";
+    for (size_t i = 0; i < pts.size(); ++i) {
+      if (i) ss << ", ";
+      ss << "[" << pts[i].x << ", " << pts[i].y << ", " << pts[i].yaw << "]";
+    }
+    ss << "], \"count\":" << pts.size() << "}";
+    res->success = true; res->message = ss.str();
+  }
+
+  // ======================== 定时录制 ========================
+  void record_loop() {
+    // 自动停止检测: cmd_vel 无输入超过 idle_timeout
+    if (auto_record_ && recording_ && !paused_) {
+      if (last_cmd_vel_time_.nanoseconds() > 0) {
+        double idle = (now() - last_cmd_vel_time_).seconds();
+        if (idle > idle_timeout_) {
+          RCLCPP_INFO(get_logger(), "⏰ 人工控制已停止 %.1fs — 自动结束录制", idle);
+          recording_ = false;
+          finished_  = true;
+          std::string msg;
+          do_finish(msg);
+          return;
+        }
+      }
+    }
+
+    if (!recording_ || paused_) return;
+
+    auto pose = get_robot_pose();
+    if (!pose) return;
+
+    // 距离过滤: 静止时不堆积点
+    if (!points_.empty() && dist({points_.back().x, points_.back().y},
+                                  {pose->x, pose->y}) < min_dist_)
+      return;
+
+    points_.push_back(*pose);
+    publish_track();
+  }
+
+  // ======================== TF 查询 ========================
+  std::optional<Pose> get_robot_pose() {
+    try {
+      auto t = tf_buffer_->lookupTransform(
+          global_frame_, robot_frame_, tf2::TimePointZero, tf2::durationFromSec(0.3));
+      double yaw = quat_to_yaw(t.transform.rotation.x, t.transform.rotation.y,
+                               t.transform.rotation.z, t.transform.rotation.w);
+      double sec = static_cast<double>(t.header.stamp.sec) +
+                   static_cast<double>(t.header.stamp.nanosec) * 1e-9;
+      return Pose{t.transform.translation.x, t.transform.translation.y, yaw, sec};
+    } catch (const tf2::TransformException&) { return std::nullopt; }
+  }
+
+  // ======================== 完成并保存 ========================
+  bool do_finish(std::string& out_msg) {
+    size_t raw_count = points_.size();
+
+    // 2D 简化 (忽略 yaw)
+    std::vector<Vec2d> raw_pts;
+    for (const auto& p : points_) raw_pts.push_back({p.x, p.y});
+    auto simplified_xy = dp_simplify(raw_pts, epsilon_, 0, raw_pts.size() - 1);
+
+    // 从原始点中找到简化点对应的完整 Poses (保持 yaw 和 时间戳)
+    simplified_.clear();
+    size_t j = 0;
+    for (size_t i = 0; i < simplified_xy.size(); ++i) {
+      // 向后搜索匹配的原始点
+      while (j < points_.size() &&
+             dist({points_[j].x, points_[j].y}, simplified_xy[i]) > epsilon_ * 0.5)
+        ++j;
+      if (j < points_.size())
+        simplified_.push_back(points_[j]);
+    }
+
+    // 计算统计
+    double total_len = 0.0;
+    for (size_t i = 1; i < simplified_.size(); ++i)
+      total_len += dist({simplified_[i].x, simplified_[i].y},
+                        {simplified_[i-1].x, simplified_[i-1].y});
+
+    double duration = 0.0;
+    if (simplified_.size() >= 2)
+      duration = simplified_.back().t - simplified_.front().t;
+
+    RCLCPP_INFO(get_logger(), "📐 路径简化: %zu → %zu 点, %.2f m, %.1f s",
+                raw_count, simplified_.size(), total_len, duration);
+
+    // 保存 YAML
+    std::string yaml_path = save_yaml(simplified_, total_len, duration);
+    publish_saved_path();
+
+    out_msg = "已保存: " + yaml_path +
+              "\n原始点数: " + std::to_string(raw_count) +
+              "\n简化后: " + std::to_string(simplified_.size()) +
+              "\n总长: " + std::to_string(static_cast<int>(total_len)) + "m" +
+              "\n时长: " + std::to_string(static_cast<int>(duration)) + "s";
+
+    RCLCPP_INFO(get_logger(), "✅ 路径录制完成: %s", out_msg.c_str());
+    return true;
+  }
+
+  // ======================== 保存 YAML ========================
+  std::string save_yaml(const std::vector<Pose>& pts,
+                        double total_len, double duration) {
+    std::string session = session_name_;
+    if (session.empty()) {
+      session = latest_session_dir(output_root_);
+      if (session.empty()) {
+        session = timestamp_str();
+      }
+    }
+    std::string dir = output_root_ + "/" + session;
+    std::string cmd = "mkdir -p \"" + dir + "\"";
+    int ret = std::system(cmd.c_str());
+    if (ret != 0) {
+      RCLCPP_ERROR(get_logger(), "❌ 创建目录失败: %s (exit=%d)", dir.c_str(), ret);
+    }
+
+    std::string filename = "recorded_path_" + timestamp_str() + ".yaml";
+    std::string path = dir + "/" + filename;
+
+    RCLCPP_INFO(get_logger(), "写入文件: %s (output_root=%s session=%s)",
+                path.c_str(), output_root_.c_str(), session.c_str());
+
+    std::ofstream f(path);
+    if (!f.is_open()) {
+      RCLCPP_ERROR(get_logger(), "❌ 无法创建文件: %s", path.c_str());
+      return path;
+    }
+    f << "# 录制路径 — teach-and-repeat 示教路径\n";
+    f << "# session: " << session << "\n";
+    f << "# 保存时间: " << timestamp_str() << "\n";
+    f << "# 顶点数: " << pts.size() << "\n";
+    f << "# 总长度: " << std::fixed << std::setprecision(2) << total_len << " m\n";
+    f << "# 持续时间: " << std::fixed << std::setprecision(1) << duration << " s\n";
+    f << "# 格式: [x, y, yaw, timestamp_sec]\n\n";
+    f << "/* path_recorder */:\n";
+    f << "  ros__parameters:\n";
+    f << "    global_frame: \"" << global_frame_ << "\"\n";
+    f << "    robot_frame: \"" << robot_frame_ << "\"\n";
+    f << "    recorded_path:\n";
+    for (const auto& p : pts)
+      f << "      - [" << std::fixed << std::setprecision(3)
+        << p.x << ", " << p.y << ", " << p.yaw << ", "
+        << std::setprecision(6) << p.t << "]\n";
+    f.close();
+
+    if (f.fail()) {
+      RCLCPP_ERROR(get_logger(), "❌ 写入文件失败: %s", path.c_str());
+    } else {
+      saved_path_ = path;
+      RCLCPP_INFO(get_logger(), "📁 路径保存至: %s (%zu 点)", path.c_str(), pts.size());
+    }
+    return path;
+  }
+
+  // ======================== 发布可视化 ========================
+  void publish_track() {
+    auto msg = nav_msgs::msg::Path();
+    msg.header.stamp = now();
+    msg.header.frame_id = global_frame_;
+    for (const auto& p : points_) {
+      geometry_msgs::msg::PoseStamped ps;
+      ps.header = msg.header;
+      ps.pose.position.x = p.x;
+      ps.pose.position.y = p.y;
+      ps.pose.position.z = 0.0;
+      ps.pose.orientation.z = std::sin(p.yaw * 0.5);
+      ps.pose.orientation.w = std::cos(p.yaw * 0.5);
+      msg.poses.push_back(ps);
+    }
+    track_pub_->publish(msg);
+  }
+
+  void publish_saved_path() {
+    const auto& pts = simplified_.empty() ? points_ : simplified_;
+    if (pts.empty()) return;
+
+    auto msg = nav_msgs::msg::Path();
+    msg.header.stamp = now();
+    msg.header.frame_id = global_frame_;
+    for (const auto& p : pts) {
+      geometry_msgs::msg::PoseStamped ps;
+      ps.header = msg.header;
+      ps.pose.position.x = p.x;
+      ps.pose.position.y = p.y;
+      ps.pose.position.z = 0.0;
+      ps.pose.orientation.z = std::sin(p.yaw * 0.5);
+      ps.pose.orientation.w = std::cos(p.yaw * 0.5);
+      msg.poses.push_back(ps);
+    }
+    saved_path_pub_->publish(msg);
+  }
+
+  // ======================== 成员 ========================
+  std::string robot_frame_, global_frame_, output_root_, session_name_;
+  double min_dist_, record_rate_, epsilon_, idle_timeout_;
+  bool auto_record_;
+  bool recording_ = false, paused_ = false, finished_ = false;
+  std::vector<Pose> points_;
+  std::vector<Pose> simplified_;
+  std::string saved_path_;
+  rclcpp::Time last_cmd_vel_time_{0};
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr track_pub_, saved_path_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
+
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr
+      srv_start_, srv_pause_toggle_, srv_finish_, srv_clear_, srv_get_path_;
+  rclcpp::TimerBase::SharedPtr timer_;
+};
+
+int main(int argc, char** argv) {
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<PathRecorderNode>());
+  rclcpp::shutdown();
+}

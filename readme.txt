@@ -230,7 +230,86 @@ ros2 launch fastlio_nav2_localization nav2_teaser_raw_rslidar_wheel_odom_bringup
 
 
 # ============================================================================
-# 3. 覆盖清扫管线 (scrubber_ws)
+# 3. 示教-重放: 自动录制路径 + 跟踪回放 (NEW 2026.08)
+# ============================================================================
+#
+# 两步: 录制 (Teach) → 回放 (Repeat)
+# 所有节点都在 cleaner 工作空间内, 完全自包含, 不依赖 scrubber_ws.
+# 录制阶段自动检测 /cmd_vel 上的人工控制 (keyboard / joystick),
+# 从 TF (map→base_footprint) 采样位姿保存为 YAML.
+# 回放阶段用 path_follower (纯跟踪) 或 Nav2 navigate_through_poses 跟踪路径.
+
+source ~/cleaner/install/setup.bash
+
+# ----------------------------------------------------------------------------
+# 3.1 录制路径 (path_recorder)
+# ----------------------------------------------------------------------------
+# 方式1: 自动模式 (默认), 监控 /cmd_vel, 检测到人为控制自动开始
+ros2 launch fastlio_nav2_localization path_recorder_launch.py \
+  output_dir:=/home/yu/cleaner/mapping_sessions \
+  global_frame:=map
+
+
+# 方式2: 纯手动模式, 通过服务控制
+ros2 launch fastlio_nav2_localization path_recorder_launch.py auto_record:=false
+
+# 录制过程:
+#   - 启动 path_recorder
+#   - 用键盘遥控机器人走一遍你想记录的路径
+#   - 停止遥控后 3 秒自动保存 (或手动调 finish 服务)
+#   → 保存到 mapping_sessions/<session_name>/recorded_path_<timestamp>.yaml
+
+# 服务控制 (所有模式通用):
+ros2 service call /path_recorder/start     std_srvs/srv/Trigger "{}"   # 手动开始
+ros2 service call /path_recorder/pause     std_srvs/srv/Trigger "{}"   # 暂停/继续
+ros2 service call /path_recorder/finish    std_srvs/srv/Trigger "{}"   # 结束保存
+ros2 service call /path_recorder/clear     std_srvs/srv/Trigger "{}"   # 清除
+ros2 service call /path_recorder/get_path  std_srvs/srv/Trigger "{}"   # 查看路径 JSON
+
+# 可视化:
+#   RViz → Add → By Topic → /path_recorder/track (录制中实时轨迹)
+#   RViz → Add → By Topic → /path_recorder/saved_path (最终简化路径)
+
+# ----------------------------------------------------------------------------
+# 3.2 回放路径 (path_replay)
+# ----------------------------------------------------------------------------
+# 方式1: path_follower 回放 (简单, 推荐)
+ros2 launch fastlio_nav2_localization path_replay_launch.py \
+  path_file:=mapping_sessions/<session>/recorded_path_<timestamp>.yaml
+
+# 方式2: Nav2 navigate_through_poses 回放 (完整导航栈, 代价地图避障)
+ros2 launch fastlio_nav2_localization path_replay_launch.py \
+  path_file:=mapping_sessions/<session>/recorded_path_<timestamp>.yaml \
+  use_nav2:=true
+
+# 回放过程:
+#   - 自动加载 YAML → 发布 /teach_path → 自动调用 start_follow
+#   - 机器人按录制路径行驶
+#   - 障碍物检测自动急停 (path_follower 模式)
+#   - 到达终点自动停止
+
+# 手动回放 (先加载, 再手动启动跟踪):
+ros2 run fastlio_nav2_localization path_loader.py \
+  path_file:=mapping_sessions/<session>/recorded_path_<timestamp>.yaml \
+  auto_start:=false
+# ... 就绪后 ...
+ros2 service call /path_follower/start_follow std_srvs/srv/Trigger "{}"
+
+# ----------------------------------------------------------------------------
+# 3.3 YAML 路径格式
+# ----------------------------------------------------------------------------
+# recorded_path_<ts>.yaml 格式:
+#   /* path_recorder */:
+#     ros__parameters:
+#       global_frame: "map"
+#       robot_frame: "base_footprint"
+#       recorded_path:
+#         - [x, y, yaw, timestamp_sec]  ← 每行一个位姿
+#         - [1.234, 5.678, 0.523, 1755000000.123]
+#         ...
+
+# ============================================================================
+# 4. 覆盖清扫管线 (scrubber_ws)
 # ============================================================================
 #
 # 3 步: 录边界 → 生成覆盖路径 → 纯跟踪执行
@@ -270,16 +349,16 @@ ros2 launch cover coverage_planner_launch.py \
 ros2 launch cover pure_pursuit_follower_launch.py
 
 # 服务控制:
-ros2 service call /pure_pursuit_follower/start_follow std_srvs/srv/Trigger "{}"   # 开始跟踪
-ros2 service call /pure_pursuit_follower/pause        std_srvs/srv/Trigger "{}"   # 暂停
-ros2 service call /pure_pursuit_follower/resume       std_srvs/srv/Trigger "{}"   # 恢复
-ros2 service call /pure_pursuit_follower/stop         std_srvs/srv/Trigger "{}"   # 停止
+ros2 service call /path_follower/start_follow std_srvs/srv/Trigger "{}"   # 开始跟踪
+ros2 service call /path_follower/pause        std_srvs/srv/Trigger "{}"   # 暂停
+ros2 service call /path_follower/resume       std_srvs/srv/Trigger "{}"   # 恢复
+ros2 service call /path_follower/stop         std_srvs/srv/Trigger "{}"   # 停止
 
 # → 发布 /cmd_vel → 底盘, 障碍自动急停, 到达终点自动停止
 
 
 # ============================================================================
-# 4. 验证命令
+# 5. 验证命令
 # ============================================================================
 
 source ~/cleaner/install/setup.bash
@@ -312,7 +391,7 @@ ros2 node info /bevplace_relocalization_node
 
 
 # ============================================================================
-# 5. 关键参数速查
+# 6. 关键参数速查
 # ============================================================================
 
 # ---- BEVPlace++ 全局定位 ----
@@ -382,6 +461,14 @@ ros2 node info /bevplace_relocalization_node
 #   publish_odom: false          ← 轮速模式 (serial_connect 已发布 /odom)
 #   republish_body_cloud: true   ← 坐标转换后发布 /cloud_registered_imu
 
+# ---- 示教路径录制 (path_recorder) ----
+# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/path_recorder.yaml
+#   auto_record: true           自动检测 /cmd_vel 开始/停止
+#   idle_timeout: 3.0           cmd_vel 无输入超时自动停止 (秒)
+#   record_rate: 10.0           采样频率 (Hz)
+#   min_point_distance: 0.05    最小采样距离 (m)
+#   simplify_epsilon: 0.02      Douglas-Peucker 简化精度 (m)
+
 # ---- 覆盖清扫 ----
 # coverage_planner:
 #   coverage_width: 0.55    覆盖宽度 (m)
@@ -394,7 +481,7 @@ ros2 node info /bevplace_relocalization_node
 
 
 # ============================================================================
-# 6. 备选: AMCL 定位链路 (scrubber_ws 旧方案)
+# 7. 备选: AMCL 定位链路 (scrubber_ws 旧方案)
 # ============================================================================
 #
 # 使用:
@@ -427,7 +514,7 @@ ros2 launch cover bringup_all_launch.py \
 
 
 # ============================================================================
-# 7. 可用 launch 文件索引
+# 8. 可用 launch 文件索引
 # ============================================================================
 #
 # ~/cleaner/src/fastlio_nav2_bringup/launch/
@@ -445,6 +532,8 @@ ros2 launch cover bringup_all_launch.py \
 #   fastlio_odom_bridge_launch.py                  ← odom 桥接单节点
 #   raycast_occupancy_grid_launch.py               ← Raycast 占据栅格生成
 #   bevplace_relocalization_launch.py              ← BEVPlace 定位单节点
+#   path_recorder_launch.py                        ← ★ 示教路径录制
+#   path_replay_launch.py                          ← ★ 路径回放
 #
 # ~/cleaner/src/fastlio_loop_backend/launch/
 #   rsairy_fastlio_loop_launch.py                ← 在线建图+回环
@@ -467,3 +556,6 @@ ros2 launch cover bringup_all_launch.py \
 SESSION=mapping_sessions/2026-07-18_14-39-09
 ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
   session_dir:=$SESSION
+  
+ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py   start_nav2:=true   start_nav2_navigation:=false   session_dir:=mapping_sessions/2026-07-18_14-39-09
+

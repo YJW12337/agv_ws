@@ -7,7 +7,7 @@ local_obstacle_cloud_filter_node:
 
     # 以 base_footprint (地平面) 为高度零点，过滤地面以上 30cm~60cm 的障碍物。
     height_reference_frame: base_footprint
-    min_obstacle_height: 0.35
+    min_obstacle_height: 0.45
     max_obstacle_height: 0.60
 
     # obstacle_min_range 基于 base_link 水平距离，过滤车身本体 0.3 m 内的障碍点云；

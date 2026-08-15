@@ -155,9 +155,9 @@ bevplace_registration_verifier_node:
     constrain_registration_to_ground_vehicle: true
     planar_map_odom_z: 0.0
 
-    # 默认先不抢现有 TEASER/GICP 的 map->odom；单独测试 BEVPlace 闭环时再打开。
-    publish_map_to_odom: false
-    # 导航组合链路中由 verifier 发布一次种子，map->odom 交给 LOCAL_TRACKING 唯一发布。
+    # 方案一：verifier 验证通过后直接发布 map->odom，绕过 TEASER 局部跟踪。
+    publish_map_to_odom: true
+    # 不再仅发布一次性种子；verifier 持续发布 map->odom TF。
     publish_localization_seed: false
     localization_seed_topic: /fastlio_nav2/bevplace/local_tracking_seed
     map_odom_publish_period_sec: 0.05

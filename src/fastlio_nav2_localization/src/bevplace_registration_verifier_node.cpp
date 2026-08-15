@@ -1,3 +1,7 @@
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include <pcl/common/transforms.h>
 #include <pcl/filters/filter.h>
 #include <pcl/filters/voxel_grid.h>
@@ -431,9 +435,15 @@ public:
     aligned_submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(aligned_submap_topic_, 2);
     publish_cloud(global_map_pub_, global_map_, map_frame_, now());
 
-    map_odom_timer_ = create_wall_timer(
-      std::chrono::duration<double>(map_odom_publish_period_sec_),
-      std::bind(&BevplaceRegistrationVerifierNode::publish_latest_map_to_odom, this));
+    // 独立线程发布 map->odom TF，避免 small_gicp 验证阻塞 ROS executor 导致 TF 超时。
+    map_odom_thread_running_ = true;
+    map_odom_thread_ = std::thread([this]() {
+      const auto period = std::chrono::duration<double>(map_odom_publish_period_sec_);
+      while (map_odom_thread_running_) {
+        publish_latest_map_to_odom();
+        std::this_thread::sleep_for(period);
+      }
+    });
     candidate_sync_timer_ = create_wall_timer(
       std::chrono::milliseconds(100),
       std::bind(&BevplaceRegistrationVerifierNode::check_candidate_sync_timeout, this));
@@ -443,6 +453,14 @@ public:
       " global_map_points=" + std::to_string(global_map_->size()) +
       " publish_map_to_odom=" + std::string(publish_map_to_odom_ ? "true" : "false") +
       " publish_localization_seed=" + std::string(publish_localization_seed_ ? "true" : "false"));
+  }
+
+  ~BevplaceRegistrationVerifierNode()
+  {
+    map_odom_thread_running_ = false;
+    if (map_odom_thread_.joinable()) {
+      map_odom_thread_.join();
+    }
   }
 
 private:
@@ -1371,7 +1389,7 @@ private:
   std::vector<std::uint32_t> latest_candidate_ids_;
   geometry_msgs::msg::PoseArray::SharedPtr pending_candidates_;
   std::int64_t pending_candidates_started_ns_{0};
-  bool has_localization_{false};
+  std::atomic<bool> has_localization_{false};
   Eigen::Affine3f latest_map_t_odom_{Eigen::Affine3f::Identity()};
   rclcpp::Time latest_map_odom_stamp_{0, 0, RCL_ROS_TIME};
 
@@ -1388,7 +1406,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr local_submap_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr target_submap_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr aligned_submap_pub_;
-  rclcpp::TimerBase::SharedPtr map_odom_timer_;
+  std::atomic<bool> map_odom_thread_running_{false};
+  std::thread map_odom_thread_;
   rclcpp::TimerBase::SharedPtr candidate_sync_timer_;
 };
 

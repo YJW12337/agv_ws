@@ -27,7 +27,10 @@ def generate_launch_description():
     fast_lio_share = get_package_share_directory("fast_lio")
     backend_share = get_package_share_directory("fastlio_loop_backend")
 
-    default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
+    default_session_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(share_dir)))),
+        "mapping_sessions", "2026-07-18_14-39-09",
+    )
     default_odom_bridge_config = os.path.join(share_dir, "config", "fastlio_odom_bridge.yaml")
     default_local_obstacle_filter_config = os.path.join(
         share_dir, "config", "local_obstacle_cloud_filter.yaml"
@@ -102,6 +105,11 @@ def generate_launch_description():
     odom_bridge_output_odom_topic = LaunchConfiguration("odom_bridge_output_odom_topic")
     start_teaser = LaunchConfiguration("start_teaser")
     start_nav2 = LaunchConfiguration("start_nav2")
+    start_nav2_navigation = LaunchConfiguration("start_nav2_navigation")
+    # 同时启用 map_server 和导航时才启动 Nav2 navigation/controller/planner 等
+    start_nav2_navigation_expr = PythonExpression([
+        "'", start_nav2, "' == 'true' and '", start_nav2_navigation, "' == 'true'",
+    ])
     start_local_obstacle_filter = LaunchConfiguration("start_local_obstacle_filter")
     local_obstacle_input_topic = LaunchConfiguration("local_obstacle_input_topic")
     local_obstacle_height_reference_frame = LaunchConfiguration(
@@ -141,7 +149,7 @@ def generate_launch_description():
             "container_name": "nav2_container",
             "log_level": log_level,
         }.items(),
-        condition=IfCondition(start_nav2),
+        condition=IfCondition(start_nav2_navigation_expr),
     )
     nav2_tf_gate = Node(
         package="fastlio_nav2_localization",
@@ -161,7 +169,7 @@ def generate_launch_description():
             }
         ],
         remappings=remappings,
-        condition=IfCondition(start_nav2),
+        condition=IfCondition(start_nav2_navigation_expr),
     )
     nav2_lifecycle_gate = Node(
         package="fastlio_nav2_localization",
@@ -169,7 +177,7 @@ def generate_launch_description():
         name="wait_for_nav2_lifecycle_ready",
         output="screen",
         parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}],
-        condition=IfCondition(start_nav2),
+        condition=IfCondition(start_nav2_navigation_expr),
     )
     nav2_rviz = Node(
         package="rviz2",
@@ -196,8 +204,8 @@ def generate_launch_description():
 
     def start_rviz_after_nav2(event, _context):
         if event.returncode == 0:
-            return [LogInfo(msg="Nav2 已全部 active，启动 RViz，现可安全发送 Goal。"), nav2_rviz]
-        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active，RViz Goal 未开放。")]
+            return [LogInfo(msg="Nav2 已全部 active，现可安全发送 Goal。")]
+        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active。")]
 
     return LaunchDescription([
         SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"),
@@ -209,7 +217,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map_fixed.yaml"]),
+            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
             description="Nav2 map_server 加载的高程静态地图 yaml；默认使用与在线 -Z 前、-X 左轴向一致的 fixed 图。",
         ),
         DeclareLaunchArgument(
@@ -301,7 +309,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("odom_bridge_output_odom_topic", default_value="/fastlio_nav2/odom"),
         DeclareLaunchArgument("start_teaser", default_value="true", description="启动 TEASER++/GICP 定位后端。"),
-        DeclareLaunchArgument("start_nav2", default_value="true", description="启动 Nav2 map_server 和 navigation，不启动 AMCL。"),
+        DeclareLaunchArgument("start_nav2", default_value="true", description="启动 Nav2 map_server 和 lifecycle 管理。"),
+        DeclareLaunchArgument(
+            "start_nav2_navigation",
+            default_value="true",
+            description="在 map_server 基础上额外启动 Nav2 navigation 全栈。设为 false 可仅保留栅格地图。",
+        ),
         DeclareLaunchArgument(
             "start_local_obstacle_filter",
             default_value="true",
@@ -317,7 +330,7 @@ def generate_launch_description():
             default_value="base_link",
             description="高度裁剪参考帧；轮速模式覆盖为 base_footprint。",
         ),
-        DeclareLaunchArgument("local_obstacle_min_height", default_value="0.35"),
+        DeclareLaunchArgument("local_obstacle_min_height", default_value="0.45"),
         DeclareLaunchArgument("local_obstacle_max_height", default_value="0.56"),
         DeclareLaunchArgument(
             "nav2_tf_wait_timeout_sec",
@@ -515,6 +528,8 @@ def generate_launch_description():
             arguments=["--ros-args", "--log-level", log_level],
             condition=IfCondition(start_nav2),
         ),
+        # RViz 直接启动，不依赖 Nav2 lifecycle
+        nav2_rviz,
         nav2_tf_gate,
         RegisterEventHandler(
             OnProcessExit(

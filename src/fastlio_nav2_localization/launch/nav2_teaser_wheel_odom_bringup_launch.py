@@ -14,7 +14,10 @@ def generate_launch_description():
     fast_lio_share = get_package_share_directory("fast_lio")
 
     upstream_launch = os.path.join(share_dir, "launch", "nav2_teaser_bringup_launch.py")
-    default_session_dir = "mapping_sessions/2026-06-12_15-29-00"
+    default_session_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(share_dir)))),
+        "mapping_sessions", "2026-07-18_14-39-09",
+    )
     default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml")
     default_nav2_params = os.path.join(share_dir, "config", "nav2_teaser_wheel_odom_params.yaml")
     default_nav_to_pose_bt_xml = os.path.join(
@@ -66,7 +69,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map_fixed.yaml"]),
+            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
             description="Nav2 map_server 加载的高程静态地图 yaml。",
         ),
         DeclareLaunchArgument("teaser_config", default_value=default_teaser_config),
@@ -144,8 +147,8 @@ def generate_launch_description():
                 "pointcloud_topic": pointcloud_topic,
                 "local_obstacle_input_topic": pointcloud_topic,
                 "local_obstacle_height_reference_frame": base_footprint_frame,
-                "local_obstacle_min_height": "0.05",
-                "local_obstacle_max_height": "0.75",
+                "local_obstacle_min_height": "0.45",
+                "local_obstacle_max_height": "0.60",
                 "map_frame": map_frame,
                 "odom_frame": odom_frame,
                 "base_frame": base_footprint_frame,

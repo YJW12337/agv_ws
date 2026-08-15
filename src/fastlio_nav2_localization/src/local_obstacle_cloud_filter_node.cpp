@@ -99,7 +99,7 @@ public:
     height_reference_frame_ =
       declare_parameter<std::string>("height_reference_frame", "base_link");
 
-    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", 0.35);
+    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", 0.45);
     max_obstacle_height_ = declare_parameter<double>("max_obstacle_height", 0.60);
     obstacle_min_range_ = declare_parameter<double>("obstacle_min_range", 0.50);
     obstacle_max_range_ = declare_parameter<double>("obstacle_max_range", 3.00);

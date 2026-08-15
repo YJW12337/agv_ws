@@ -20,6 +20,8 @@ find_package(nav_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(small_gicp REQUIRED)
 find_package(teaserpp REQUIRED)
@@ -140,6 +142,32 @@ ament_target_dependencies(raycast_occupancy_grid_node
   nav_msgs
 )
 
+add_executable(path_recorder_node src/path_recorder_node.cpp)
+target_link_libraries(path_recorder_node
+  Eigen3::Eigen
+)
+ament_target_dependencies(path_recorder_node
+  rclcpp
+  nav_msgs
+  geometry_msgs
+  std_msgs
+  std_srvs
+  visualization_msgs
+  tf2
+  tf2_ros
+)
+
+add_executable(path_follower_node src/path_follower_node.cpp)
+ament_target_dependencies(path_follower_node
+  rclcpp
+  nav_msgs
+  geometry_msgs
+  sensor_msgs
+  std_srvs
+  tf2
+  tf2_ros
+)
+
 install(TARGETS
   pcd_relocalization_node
   initial_submap_localization_node
@@ -148,6 +176,8 @@ install(TARGETS
   local_obstacle_cloud_filter_node
   bevplace_registration_verifier_node
   raycast_occupancy_grid_node
+  path_recorder_node
+  path_follower_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -159,6 +189,7 @@ install(PROGRAMS
   scripts/bevplace_extract_descriptors.py
   scripts/bevplace_prepare_dataset.py
   scripts/bevplace_retrieval_eval.py
+  scripts/path_loader.py
   scripts/rviz2_gl3plus_wrapper.sh
   DESTINATION lib/${PROJECT_NAME}
 )
