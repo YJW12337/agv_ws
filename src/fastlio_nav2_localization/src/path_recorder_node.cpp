@@ -21,7 +21,10 @@
 //=============================================================================
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -62,6 +65,20 @@ static std::string timestamp_str() {
   localtime_r(&t, &tm);
   std::ostringstream ss;
   ss << std::put_time(&tm, "%Y-%m-%d_%H-%M-%S");
+  return ss.str();
+}
+
+// 本地墙钟时间 "HH:MM:SS.mmm" (日志事件用)
+static std::string wall_time_str() {
+  using namespace std::chrono;
+  auto now = system_clock::now();
+  auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+  auto t = system_clock::to_time_t(now);
+  std::tm tm;
+  localtime_r(&t, &tm);
+  std::ostringstream ss;
+  ss << std::put_time(&tm, "%H:%M:%S") << "."
+     << std::setw(3) << std::setfill('0') << ms.count();
   return ss.str();
 }
 
@@ -149,6 +166,14 @@ public:
     idle_timeout_ = declare_parameter<double>("idle_timeout", 3.0);
     auto_record_  = declare_parameter<bool>("auto_record", true);
 
+    // ---- 日志 (输出到 地图文件夹/导航log) ----
+    log_enabled_ = declare_parameter<bool>("log_enabled", true);
+    {
+      std::string sub = declare_parameter<std::string>("log_subdir", "导航log");
+      log_dir_ = output_root_ + "/" + sub;
+    }
+    if (log_enabled_) open_log();
+
     // ---- TF ----
     tf_buffer_   = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -205,6 +230,7 @@ private:
         paused_    = false;
         finished_  = false;
         RCLCPP_INFO(get_logger(), "🔴 自动检测到人工控制 — 开始录制");
+        log_event("自动检测到人工控制, 开始录制");
       }
     }
   }
@@ -218,6 +244,7 @@ private:
     finished_  = false;
     last_cmd_vel_time_ = now();  // 防止被 idle 检测立即停止
     RCLCPP_INFO(get_logger(), "🔴 手动开始录制 — 请驾驶机器人");
+    log_event("手动开始录制");
     res->success = true; res->message = "开始录制";
   }
 
@@ -228,6 +255,8 @@ private:
     }
     paused_ = !paused_;
     RCLCPP_INFO(get_logger(), "%s (%zu 点)", paused_ ? "⏸ 暂停" : "▶ 继续", points_.size());
+    log_event(std::string(paused_ ? "暂停" : "继续") +
+              "录制, 点=" + std::to_string(points_.size()));
     res->success = true;
     res->message = paused_ ? "已暂停" : "已继续";
   }
@@ -252,6 +281,7 @@ private:
     points_.clear(); simplified_.clear();
     last_cmd_vel_time_ = rclcpp::Time(0);
     RCLCPP_INFO(get_logger(), "🗑 已清除");
+    log_event("清除录制数据");
     res->success = true; res->message = "已清除";
   }
 
@@ -281,6 +311,7 @@ private:
         double idle = (now() - last_cmd_vel_time_).seconds();
         if (idle > idle_timeout_) {
           RCLCPP_INFO(get_logger(), "⏰ 人工控制已停止 %.1fs — 自动结束录制", idle);
+          log_event("人工控制停止 " + std::to_string(idle) + "s, 自动结束录制");
           recording_ = false;
           finished_  = true;
           std::string msg;
@@ -362,6 +393,11 @@ private:
               "\n时长: " + std::to_string(static_cast<int>(duration)) + "s";
 
     RCLCPP_INFO(get_logger(), "✅ 路径录制完成: %s", out_msg.c_str());
+    log_event("录制完成, 原始点=" + std::to_string(raw_count) +
+              " 简化点=" + std::to_string(simplified_.size()) +
+              " 总长=" + std::to_string(total_len) + "m" +
+              " 时长=" + std::to_string(duration) + "s" +
+              " 文件=" + saved_path_);
     return true;
   }
 
@@ -458,10 +494,37 @@ private:
     saved_path_pub_->publish(msg);
   }
 
+  // ======================== 日志 ========================
+  void open_log() {
+    std::string cmd = "mkdir -p \"" + log_dir_ + "\"";
+    int ret = std::system(cmd.c_str());
+    (void)ret;
+    log_path_ = log_dir_ + "/nav_record_" + timestamp_str() + ".log";
+    log_file_.open(log_path_);
+    if (!log_file_.is_open()) {
+      RCLCPP_WARN(get_logger(), "⚠️ 无法打开日志文件: %s", log_path_.c_str());
+      return;
+    }
+    log_file_ << "# path_recorder 录制日志\n";
+    log_file_ << "# 列: ts [EVT] 事件描述\n";
+    log_file_.flush();
+    RCLCPP_INFO(get_logger(), "📄 录制日志: %s", log_path_.c_str());
+  }
+
+  void log_event(const std::string& evt) {
+    if (!log_enabled_ || !log_file_.is_open()) return;
+    log_file_ << wall_time_str() << " [EVT] " << evt << "\n";
+    log_file_.flush();
+  }
+
   // ======================== 成员 ========================
   std::string robot_frame_, global_frame_, output_root_, session_name_;
   double min_dist_, record_rate_, epsilon_, idle_timeout_;
   bool auto_record_;
+  // 日志
+  bool log_enabled_ = true;
+  std::string log_dir_, log_path_;
+  std::ofstream log_file_;
   bool recording_ = false, paused_ = false, finished_ = false;
   std::vector<Pose> points_;
   std::vector<Pose> simplified_;

@@ -13,6 +13,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(rosidl_default_runtime REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -28,6 +30,11 @@ find_package(teaserpp REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(positioning_module REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters kdtree registration features search)
+
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "srv/StartSelected.srv"
+  DEPENDENCIES std_msgs
+)
 
 add_executable(pcd_relocalization_node src/pcd_relocalization_node.cpp)
 target_include_directories(pcd_relocalization_node PRIVATE ${PCL_INCLUDE_DIRS})
@@ -168,6 +175,20 @@ ament_target_dependencies(path_follower_node
   tf2_ros
 )
 
+add_executable(waypoint_docking_node src/waypoint_docking_node.cpp)
+ament_target_dependencies(waypoint_docking_node
+  rclcpp
+  nav_msgs
+  geometry_msgs
+  std_msgs
+  std_srvs
+  visualization_msgs
+  tf2
+  tf2_ros
+)
+rosidl_target_interfaces(waypoint_docking_node
+  ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
 install(TARGETS
   pcd_relocalization_node
   initial_submap_localization_node
@@ -178,6 +199,7 @@ install(TARGETS
   raycast_occupancy_grid_node
   path_recorder_node
   path_follower_node
+  waypoint_docking_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

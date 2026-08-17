@@ -55,6 +55,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "session_name", default_value="",
             description="Session name, empty = auto-detect latest."),
+        DeclareLaunchArgument(
+            "log_enabled", default_value="true",
+            description="是否输出录制日志到 地图文件夹/导航log."),
 
         Node(
             package="fastlio_nav2_localization",
@@ -71,6 +74,7 @@ def generate_launch_description():
                 "idle_timeout": LaunchConfiguration("idle_timeout"),
                 "output_dir": LaunchConfiguration("output_dir"),
                 "session_name": LaunchConfiguration("session_name"),
+                "log_enabled": LaunchConfiguration("log_enabled"),
             }],
         ),
     ])

@@ -308,6 +308,101 @@ ros2 service call /path_follower/start_follow std_srvs/srv/Trigger "{}"
 #         - [1.234, 5.678, 0.523, 1755000000.123]
 #         ...
 
+# ----------------------------------------------------------------------------
+# 3.4 多点临时停靠点 (waypoint_docking) (NEW 2026.08)
+# ----------------------------------------------------------------------------
+# 设置多个停靠点, 机器人依次前往并在每点停靠指定时长, 之后去下一点.
+# 复用 path_follower 做点间跟踪 (不重复造轮子), 编排器只负责"去哪/停多久/何时去下一点".
+
+# 启动 (编排器 + path_follower 一起拉起):
+ros2 launch fastlio_nav2_localization waypoint_docking_launch.py
+
+# 用预编辑好的 YAML 启动 (自动加载停靠点):
+ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
+  points_file:=mapping_sessions/<session>/dock_points_<ts>.yaml
+
+# 方式1: 遥控录点 (逐个开到位后记录当前位姿):
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger "{}"   # 记录当前位置为停靠点
+# ... 遥控到下一个点, 再 add_current ...
+
+# 方式2: 手动编辑 YAML (见 3.5 格式), 然后加载:
+ros2 service call /waypoint_docking/load  std_srvs/srv/Trigger "{}"         # 从 points_file 加载
+
+# 停靠点管理:
+ros2 service call /waypoint_docking/list        std_srvs/srv/Trigger "{}"   # 查看 JSON
+ros2 service call /waypoint_docking/save        std_srvs/srv/Trigger "{}"   # 保存到 YAML
+ros2 service call /waypoint_docking/remove_last std_srvs/srv/Trigger "{}"   # 删除最后一个
+ros2 service call /waypoint_docking/clear       std_srvs/srv/Trigger "{}"   # 清空
+
+# 执行控制:
+ros2 service call /waypoint_docking/start  std_srvs/srv/Trigger "{}"   # 开始依次停靠 (全部点)
+
+# 只停靠指定几个点 (1-based 序号, 按给定顺序依次停靠):
+ros2 service call /waypoint_docking/start_selected \
+  fastlio_nav2_localization/srv/StartSelected "{indices: [2, 5, 7]}"
+
+ros2 service call /waypoint_docking/skip   std_srvs/srv/Trigger "{}"   # 跳过当前停靠(提前离开)
+ros2 service call /waypoint_docking/pause  std_srvs/srv/Trigger "{}"   # 暂停
+ros2 service call /waypoint_docking/resume std_srvs/srv/Trigger "{}"   # 恢复
+ros2 service call /waypoint_docking/stop   std_srvs/srv/Trigger "{}"   # 停止整个流程
+
+# 可视化:
+#   RViz → Add → By Topic → /waypoint_docking/dock_markers (停靠点+序号)
+#   RViz → Add → By Topic → /waypoint_docking/status (状态文字)
+
+# ----------------------------------------------------------------------------
+# 3.5 停靠点 YAML 格式
+# ----------------------------------------------------------------------------
+# dock_points_<ts>.yaml 格式:
+#   waypoint_docking:
+#     ros__parameters:
+#       global_frame: "map"
+#       default_stay_sec: 5.0
+#       dock_points:
+#         - [x, y, yaw, stay_sec]   ← 每行一个停靠点 (stay_sec 可省略, 用默认)
+#         - [1.0, 2.0, 0.0, 5.0]
+#         - [3.5, 4.0, 1.57]
+
+# ----------------------------------------------------------------------------
+# 3.6 完整启动命令 (从零到执行)
+# ----------------------------------------------------------------------------
+# 前置: 底盘 + 定位必须先跑通 (map→base_footprint TF 存在), 编排器才能工作.
+
+# 终端0 — CAN + 底盘驱动
+sudo ip link set can0 down
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+ros2 run turn_on_robot turn_on_robot
+
+# 终端1 — 定位 (二选一)
+ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
+  session_dir:=mapping_sessions/<session_name>
+# 或 (纯 TEASER + 轮速, 无 GPU):
+ros2 launch fastlio_nav2_localization nav2_teaser_wheel_odom_bringup_launch.py \
+  session_dir:=mapping_sessions/<session_name>
+
+# 终端2 — 停靠点编排器 (自动拉起 path_follower, auto_start 模式)
+source ~/cleaner/install/setup.bash
+ros2 launch fastlio_nav2_localization waypoint_docking_launch.py
+
+# 终端3 — 键盘遥控 (录点时用)
+ros2 run keyboard_control keyboard_control
+
+# ---- 典型流程: 录 3 点 → 只停靠 1、3 点 ----
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger "{}"   # 点1
+# ... 遥控到点2 ...
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger "{}"   # 点2
+# ... 遥控到点3 ...
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger "{}"   # 点3
+
+ros2 service call /waypoint_docking/list std_srvs/srv/Trigger "{}"          # 确认
+ros2 service call /waypoint_docking/save std_srvs/srv/Trigger "{}"          # 保存 (可选)
+
+ros2 service call /waypoint_docking/start std_srvs/srv/Trigger "{}"         # 全部停靠
+# 或只停靠指定几个点:
+ros2 service call /waypoint_docking/start_selected \
+  fastlio_nav2_localization/srv/StartSelected "{indices: [1, 3]}"
+
 # ============================================================================
 # 4. 覆盖清扫管线 (scrubber_ws)
 # ============================================================================
@@ -469,6 +564,13 @@ ros2 node info /bevplace_relocalization_node
 #   min_point_distance: 0.05    最小采样距离 (m)
 #   simplify_epsilon: 0.02      Douglas-Peucker 简化精度 (m)
 
+# ---- 多点临时停靠点 (waypoint_docking) ----
+# 配置文件: ~/cleaner/src/fastlio_nav2_localization/config/waypoint_docking.yaml
+#   arrive_tolerance: 0.2      到达判定距离 (m)
+#   arrive_yaw_tolerance: 0.25 到达判定角度 (rad)
+#   default_stay_sec: 5.0      默认停靠时长 (s)
+#   dock_rate: 10.0            状态机循环频率 (Hz)
+
 # ---- 覆盖清扫 ----
 # coverage_planner:
 #   coverage_width: 0.55    覆盖宽度 (m)
@@ -534,6 +636,7 @@ ros2 launch cover bringup_all_launch.py \
 #   bevplace_relocalization_launch.py              ← BEVPlace 定位单节点
 #   path_recorder_launch.py                        ← ★ 示教路径录制
 #   path_replay_launch.py                          ← ★ 路径回放
+#   waypoint_docking_launch.py                     ← ★ 多点临时停靠点
 #
 # ~/cleaner/src/fastlio_loop_backend/launch/
 #   rsairy_fastlio_loop_launch.py                ← 在线建图+回环

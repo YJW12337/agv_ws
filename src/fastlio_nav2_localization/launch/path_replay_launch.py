@@ -42,6 +42,7 @@ def generate_launch_description():
     regulated_min_radius = LaunchConfiguration("regulated_min_radius")
     regulated_min_speed = LaunchConfiguration("regulated_min_speed")
     goal_tolerance_linear = LaunchConfiguration("goal_tolerance_linear")
+    log_enabled = LaunchConfiguration("log_enabled")
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -77,6 +78,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "goal_tolerance_linear", default_value="0.2",
             description="终点判定距离 (m)."),
+        DeclareLaunchArgument(
+            "log_enabled", default_value="true",
+            description="是否输出导航日志到 地图文件夹/导航log."),
 
         # ---- path_loader: 加载 YAML → 发布 /teach_path ----
         Node(
@@ -112,6 +116,7 @@ def generate_launch_description():
                 "global_frame": "map",
                 "robot_frame": "base_footprint",
                 "obstacle_enabled": True,
+                "log_enabled": log_enabled,
             }],
         ),
     ])

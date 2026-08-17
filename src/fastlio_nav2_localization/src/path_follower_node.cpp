@@ -22,7 +22,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 
@@ -48,6 +53,29 @@ static inline double quat_yaw(double x, double y, double z, double w) {
 }
 static inline double clamp(double v, double lo, double hi) {
   return std::max(lo, std::min(hi, v));
+}
+
+// 本地墙钟时间 "HH:MM:SS.mmm" (日志用, 便于与真人操作/其他系统时间对齐)
+static std::string wall_time_str() {
+  using namespace std::chrono;
+  auto now = system_clock::now();
+  auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+  auto t = system_clock::to_time_t(now);
+  std::tm tm;
+  localtime_r(&t, &tm);
+  std::ostringstream ss;
+  ss << std::put_time(&tm, "%H:%M:%S") << "."
+     << std::setw(3) << std::setfill('0') << ms.count();
+  return ss.str();
+}
+// 日志文件名时间戳 "YYYY-MM-DD_HH-MM-SS"
+static std::string wall_ts_filename() {
+  auto t = std::time(nullptr);
+  std::tm tm;
+  localtime_r(&t, &tm);
+  std::ostringstream ss;
+  ss << std::put_time(&tm, "%Y-%m-%d_%H-%M-%S");
+  return ss.str();
 }
 
 // ==================================================================
@@ -95,6 +123,23 @@ public:
     ctrl_hz_      = declare_parameter("control_rate", 20.0);
     robot_frame_  = declare_parameter<std::string>("robot_frame", "base_footprint");
     global_frame_ = declare_parameter<std::string>("global_frame", "map");
+    auto_start_   = declare_parameter("auto_start", false);
+
+    // ---- 导航日志 (输出到 地图文件夹/导航log) ----
+    log_enabled_ = declare_parameter("log_enabled", true);
+    log_rate_    = declare_parameter("log_rate", 10.0);
+    {
+      std::string output_dir = declare_parameter<std::string>(
+          "output_dir",
+          std::string(getenv("HOME") ? getenv("HOME") : ".") + "/cleaner/mapping_sessions");
+      if (!output_dir.empty() && output_dir[0] == '~') {
+        const char* home = getenv("HOME");
+        if (home) output_dir = std::string(home) + output_dir.substr(1);
+      }
+      std::string sub = declare_parameter<std::string>("log_subdir", "导航log");
+      log_dir_ = output_dir + "/" + sub;
+    }
+    if (log_enabled_) open_log();
 
     // ---- TF ----
     tf_buffer_   = std::make_unique<tf2_ros::Buffer>(get_clock());
@@ -149,6 +194,7 @@ private:
     obs_clear_ = rclcpp::Time(0);
     state_ = State::FOLLOWING;
     RCLCPP_INFO(get_logger(), "▶ 开始跟踪: %zu waypoints", path_->poses.size());
+    log_event("start_follow 手动开始跟踪, waypoints=" + std::to_string(path_->poses.size()));
     res->success = true; res->message = "开始跟踪";
   }
 
@@ -157,6 +203,7 @@ private:
     state_ = State::IDLE;
     obs_clear_ = rclcpp::Time(0);
     publish_stop();
+    log_event("stop 停止跟踪");
     res->success = true; res->message = "已停止";
   }
 
@@ -164,6 +211,7 @@ private:
                 std_srvs::srv::Trigger::Response::SharedPtr res) {
     if (state_ == State::FOLLOWING) {
       state_ = State::PAUSED; publish_stop();
+      log_event("pause 暂停跟踪");
       res->success = true; res->message = "已暂停";
     } else { res->success = false; res->message = "不在跟踪中"; }
   }
@@ -172,6 +220,7 @@ private:
                  std_srvs::srv::Trigger::Response::SharedPtr res) {
     if (state_ == State::PAUSED) {
       state_ = State::FOLLOWING;
+      log_event("resume 恢复跟踪");
       res->success = true; res->message = "已恢复";
     } else { res->success = false; res->message = "未暂停"; }
   }
@@ -184,6 +233,18 @@ private:
     build_dense_path();
     if (first) RCLCPP_INFO(get_logger(),
       "📥 收到路径: %zu waypoints → 插值 %zu 点", msg->poses.size(), dense_path_.size());
+    log_event("收到路径 waypoints=" + std::to_string(msg->poses.size()) +
+              " 插值点=" + std::to_string(dense_path_.size()));
+    // auto_start 模式: 空闲/已结束时收到新路径直接开始跟踪 (供 waypoint_docking 等编排器用)
+    if (auto_start_ && (state_ == State::IDLE || state_ == State::FINISHED)) {
+      path_idx_ = 0;
+      dense_idx_ = 0;
+      last_cmd_ = geometry_msgs::msg::Twist();
+      obs_clear_ = rclcpp::Time(0);
+      state_ = State::FOLLOWING;
+      RCLCPP_INFO(get_logger(), "▶ 自动开始跟踪: %zu waypoints", msg->poses.size());
+      log_event("auto_start 自动开始跟踪, waypoints=" + std::to_string(msg->poses.size()));
+    }
   }
 
   // 路径插值加密: 相邻 waypoint 间按 interp_step_ 线性插值 (位置+yaw 最短角)
@@ -253,12 +314,16 @@ private:
     }
 
     auto now = get_clock()->now();
+    dbg_obs_pts_ = count;
+    dbg_obs_min_z_ = (count > 0) ? min_z : 0.0;
     if (count >= obs_min_pts_) {
       if (state_ == State::FOLLOWING) {
         state_ = State::OBSTACLE;
         obs_clear_ = rclcpp::Time(0);
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
           "🛑 障碍减速: %d 点 最近=%.2fm", count, min_z);
+        log_event("障碍减速, 点=" + std::to_string(count) +
+                  " 最近=" + std::to_string(min_z) + "m");
       }
     } else if (state_ == State::OBSTACLE) {
       if (obs_clear_.nanoseconds() == 0) obs_clear_ = now;
@@ -266,6 +331,7 @@ private:
         state_ = State::FOLLOWING;
         obs_clear_ = rclcpp::Time(0);
         RCLCPP_INFO(get_logger(), "✅ 障碍清除, 恢复");
+        log_event("障碍清除, 恢复跟踪");
       }
     }
   }
@@ -312,6 +378,8 @@ private:
       if (std::abs(vx) < 0.002) {
         state_ = State::FINISHED;
         RCLCPP_INFO(get_logger(), "✅ 到达终点 (最终yaw误差=%.1f°)", yaw_err * 180.0 / M_PI);
+        log_event("到达终点, 最终yaw误差=" +
+                  std::to_string(yaw_err * 180.0 / M_PI) + "°");
       }
       return;
     }
@@ -346,12 +414,15 @@ private:
     cmd_vel_pub_->publish(cmd);
     last_cmd_ = cmd;
 
-    // 诊断日志
+    // 诊断日志 (console)
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
       "[%s] %s 机头=%.1f° θe=%.1f° cte=%.2fm vx=%.2f ω=%.2f 终=%.2fm %zu/%zu",
       state_name(), controller_type_.c_str(),
       robot->yaw * 180.0 / M_PI, dbg_theta_e_ * 180.0 / M_PI, dbg_cte_,
       vx, wz, dist_end, path_idx_, path_ ? path_->poses.size() : 0);
+
+    // 导航日志 (文件, 便于离线分析)
+    log_nav(*robot, vx, wz, dist_end);
   }
 
   // ======================== TF ========================
@@ -448,6 +519,20 @@ private:
     return best;
   }
 
+  // 密集路径上找前视点: 从 start 向后找第一个距离 >= Ld 的点.
+  // 相比稀疏 find_lookahead, 密集路径点间距 0.05m, 2 点路径也能平滑前视,
+  // 不会因"机器人离起点超过 Ld"而把前视点跳回起点 (导致原地打转).
+  std::optional<Vec2d> find_lookahead_dense(double rx, double ry, double Ld, size_t start) {
+    if (dense_path_.empty()) return std::nullopt;
+    for (size_t i = start; i < dense_path_.size(); ++i) {
+      double dx = dense_path_[i][0] - rx;
+      double dy = dense_path_[i][1] - ry;
+      if (std::hypot(dx, dy) >= Ld)
+        return Vec2d{dense_path_[i][0], dense_path_[i][1]};
+    }
+    return Vec2d{dense_path_.back()[0], dense_path_.back()[1]};
+  }
+
   // 目标线速度: 以 accel_vx_ 匀减速, 正好在目标圈边缘减到 0
   double compute_target_vx(double dist_end) {
     double d = std::max(0.0, dist_end - goal_tol_xy_);   // 到目标圈的剩余距离
@@ -459,12 +544,21 @@ private:
     double curv_scale = curvature_scale(path_idx_);
     double Ld = clamp((la_base_ + la_kv_ * std::abs(last_cmd_.linear.x)) * curv_scale,
                       la_min_, la_max_);
-    auto tgt = find_lookahead(robot.x, robot.y, Ld, path_idx_);
-    if (!tgt) { dbg_theta_e_ = 0.0; dbg_cte_ = 0.0; return 0.0; }
+    // 前视点优先用密集路径 (2 点路径也能平滑前视, 避免前视点跳回起点导致原地打转)
+    std::optional<Vec2d> tgt;
+    if (!dense_path_.empty()) {
+      dense_idx_ = find_closest_dense(robot.x, robot.y, dense_idx_);
+      tgt = find_lookahead_dense(robot.x, robot.y, Ld, dense_idx_);
+    } else {
+      tgt = find_lookahead(robot.x, robot.y, Ld, path_idx_);
+    }
+    if (!tgt) { dbg_theta_e_ = 0.0; dbg_cte_ = 0.0; dbg_ld_ = 0.0; return 0.0; }
     double dx = tgt->x - robot.x, dy = tgt->y - robot.y;
     double alpha = normalize_angle(std::atan2(dy, dx) - robot.yaw);
     dbg_theta_e_ = alpha;
     dbg_cte_ = 0.0;
+    dbg_ld_ = Ld;
+    dbg_lookahead_ = {tgt->x, tgt->y};
     return 2.0 * std::sin(alpha) / std::max(Ld, 0.01);
   }
 
@@ -481,6 +575,8 @@ private:
 
     dbg_theta_e_ = theta_e;
     dbg_cte_ = cte;
+    dbg_ld_ = 0.0;                        // Stanley 无前视点
+    dbg_lookahead_ = {p[0], p[1]};        // 用最近路径点近似
 
     // steer = theta_e - atan(k_cte * cte / |v|)
     double steer = theta_e - std::atan2(k_cte_ * cte,
@@ -537,6 +633,18 @@ private:
     }
   }
 
+  // 状态短码 (日志 CSV 用 ASCII, 便于 grep/脚本解析)
+  const char* state_code() {
+    switch (state_) {
+      case State::IDLE:     return "IDLE";
+      case State::FOLLOWING:return "FOLLOW";
+      case State::PAUSED:   return "PAUSED";
+      case State::OBSTACLE: return "OBSTACLE";
+      case State::FINISHED: return "FINISHED";
+      default:              return "?";
+    }
+  }
+
   void publish_stop() {
     geometry_msgs::msg::Twist cmd;
     cmd_vel_pub_->publish(cmd);
@@ -555,6 +663,55 @@ private:
     last_cmd_ = cmd;
   }
 
+  // ======================== 导航日志 ========================
+  void open_log() {
+    std::string cmd = "mkdir -p \"" + log_dir_ + "\"";
+    int ret = std::system(cmd.c_str());
+    (void)ret;
+    log_path_ = log_dir_ + "/nav_follow_" + wall_ts_filename() + ".log";
+    log_file_.open(log_path_);
+    if (!log_file_.is_open()) {
+      RCLCPP_WARN(get_logger(), "⚠️ 无法打开日志文件: %s", log_path_.c_str());
+      return;
+    }
+    log_file_ << "# path_follower 导航日志\n";
+    log_file_ << "# 列: ts,state,ctrl,x,y,yaw_deg,theta_e_deg,cte,Ld,look_x,look_y,vx,wz,dist_end,idx,total,obs_pts\n";
+    log_file_.flush();
+    RCLCPP_INFO(get_logger(), "📄 导航日志: %s", log_path_.c_str());
+  }
+
+  // 事件日志 (状态切换/关键事件, 带墙钟时间戳)
+  void log_event(const std::string& evt) {
+    if (!log_enabled_ || !log_file_.is_open()) return;
+    log_file_ << wall_time_str() << " [EVT] " << evt << "\n";
+    log_file_.flush();
+  }
+
+  // 周期导航状态日志 (CSV 一行, 限速 log_rate_ Hz)
+  void log_nav(const Pose& r, double vx, double wz, double dist_end) {
+    if (!log_enabled_ || !log_file_.is_open()) return;
+    auto now = get_clock()->now();
+    if (last_log_t_.nanoseconds() > 0 &&
+        (now - last_log_t_).seconds() < (1.0 / std::max(log_rate_, 0.1)))
+      return;
+    last_log_t_ = now;
+    log_file_ << wall_time_str()
+              << "," << state_code()
+              << "," << controller_type_
+              << "," << std::fixed << std::setprecision(3)
+              << r.x << "," << r.y << "," << (r.yaw * 180.0 / M_PI)
+              << "," << std::setprecision(2)
+              << (dbg_theta_e_ * 180.0 / M_PI) << "," << dbg_cte_
+              << "," << dbg_ld_
+              << "," << dbg_lookahead_.x << "," << dbg_lookahead_.y
+              << "," << vx << "," << wz
+              << "," << dist_end
+              << "," << path_idx_ << "," << (path_ ? path_->poses.size() : 0)
+              << "," << dbg_obs_pts_
+              << "\n";
+    log_file_.flush();
+  }
+
   // ======================== 成员 ========================
   State state_ = State::IDLE;
   nav_msgs::msg::Path::SharedPtr path_;
@@ -569,6 +726,7 @@ private:
   double obs_stop_z_, obs_half_y_, obs_h_min_, obs_h_max_, obs_clear_s_;
   int obs_min_pts_;
   double ctrl_hz_;
+  bool auto_start_;
   std::string robot_frame_, global_frame_;
 
   std::string controller_type_;
@@ -577,6 +735,17 @@ private:
   std::vector<std::array<double, 3>> dense_path_;  // {x, y, yaw} 插值后的密集路径
   size_t dense_idx_ = 0;
   double dbg_theta_e_ = 0.0, dbg_cte_ = 0.0;  // 诊断用
+
+  // 导航日志
+  bool log_enabled_ = true;
+  double log_rate_ = 10.0;
+  std::string log_dir_, log_path_;
+  std::ofstream log_file_;
+  rclcpp::Time last_log_t_{0};
+  Vec2d dbg_lookahead_{0, 0};
+  double dbg_ld_ = 0.0;
+  int dbg_obs_pts_ = 0;
+  double dbg_obs_min_z_ = 0.0;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

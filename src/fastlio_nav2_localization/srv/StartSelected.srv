@@ -1,0 +1,6 @@
+# 选择要执行的停靠点序号 (1-based, 按给定顺序依次停靠)
+# 例: indices: [2, 5, 7] → 只去第 2、5、7 号停靠点
+int32[] indices
+---
+bool success
+string message
