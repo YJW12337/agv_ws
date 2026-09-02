@@ -1,0 +1,54 @@
+# imu_republish_node：把 rslidar_sdk 的原始 IMU 转成 REP-103 并重发布给 robot_localization。
+#
+# 轴转换是「轴重映射 + 每轴符号」，比旋转矩阵直观、便于静置标定。
+# 标定结果（实测静置 /rslidar_imu_data）：
+#   linear_acceleration ≈ (x≈-0.017, y≈+1.000, z≈+0.016) —— 重力（比力）落在 +Y，
+#   且单位是 g（RSAIRY acceUnit = acclFsr/32768），不是 m/s²；陀螺已是 rad/s。
+#   由 FAST-LIO 的 extrinsic_R ≈ [[0,-1,0],[-1,0,0],[0,0,-1]] 交叉验证：
+#   雷达 Z(前)→IMU -Z，IMU +Y=竖直向上。得到 det=+1 的 REP-103 映射：
+#     输出 x(前) ← -输入z、输出 y(左) ← -输入x、输出 z(上) ← +输入y。
+#   静置时输出 acc 应 ≈ (0,0,+9.8) m/s²（比力指向上）、gyro ≈ 0。
+# 注意：RSAIRY 加速度是 g 单位，必须乘 acc_scale(=9.80665) 转 m/s²。
+
+imu_republish_node:
+  ros__parameters:
+    input_topic: /rslidar_imu_data
+    output_topic: /imu/data
+    output_frame: imu_link
+    # rslidar IMU 时间戳是雷达上电时间（use_lidar_clock），与系统时钟差 ~1.78e9 秒，
+    # EKF 用系统时间会把它当过期数据丢掉，必须置 true 重打系统时间。
+    use_system_time: true
+
+    # 输出 x/y/z 各取输入哪个轴（必须是 x/y/z 的一次置换）。
+    axis_map_x: "z"
+    axis_map_y: "x"
+    axis_map_z: "y"
+
+    # 每轴符号；保持 sign_x*sign_y*sign_z 的乘积为 +1（纯旋转），
+    # 否则陀螺仪作为轴向量会额外反号，gyro/acc 无法共用同一套变换。
+    sign_x: -1.0
+    sign_y: -1.0
+    sign_z: 1.0
+
+    # RSAIRY 加速度单位是 g，转 m/s² 需乘 9.80665；陀螺已是 rad/s，缩放 1.0。
+    acc_scale: 9.80665
+    gyro_scale: 1.0
+
+    # 补发的协方差（rslidar 未提供）。
+    gyro_cov: 0.01
+    acc_cov: 0.1
+
+    # 是否从重力比力估 roll/pitch 填进 orientation（让 EKF 姿态可观，抑制陀螺零偏漂移）。
+    publish_orientation: true
+    # roll/pitch 由重力估计的可信度（rad²，标准差约 sqrt(0.001)≈0.032 rad≈1.8°）。
+    # 静置准、运动时被线加速度污染，取值别太小以免运动时过度信任。
+    orientation_cov: 0.001
+    # yaw 重力估不出来，协方差置很大表示未知（EKF 用 gyro/轮速融合 yaw，不消费它）。
+    yaw_cov: 1.0e6
+
+    # 运动门控：陀螺 z 轴零偏会让 yaw 在静止/直行时持续漂移，而轮速 odom 此时 vyaw≈0
+    # 更可信。开启后订阅轮速 odom，|angular.z| 低于阈值（没在转弯）就清零陀螺 yaw 角速度，
+    # 只在确实转弯时才参考陀螺。阈值 0.03 rad/s ≈ 1.7°/s，可据实际静止抖动微调。
+    enable_motion_gate: true
+    motion_angular_threshold: 0.03
+    odom_topic: /odom

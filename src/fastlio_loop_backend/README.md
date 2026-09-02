@@ -144,37 +144,29 @@ voxel_probability_map.csv
 
 ## 6. 生成 Nav2 静态栅格图
 
-高程地图节点使用清理后的 `red_yellow_removed_map.pcd` 和 `voxel_probability_map.csv`。输出的静态图采用 Nav2 三值约定：占据 `0`、未知 `127`、空闲 `254`。
+Nav2 使用 **raycast 占用栅格图**，由 `fastlio_nav2_localization` 的 `raycast_occupancy_grid_node` 生成：按 `poses_optimized.txt` 顺序重放 `keyframes/*.pcd`，逐帧用视线投射 + log-odds 状态机标记 free/occupied，比高度分割法更能完整标记可通行区域、正确处理遮挡。输出采用 Nav2 三值约定：占据 `0`、未知 `127`、空闲 `254`。
 
 ```bash
-ros2 launch fastlio_loop_backend elevation_map_builder_launch.py \
-  session_dir:=$SESSION \
-  input_pcd:=red_yellow_removed_map.pcd \
-  input_probability_csv:=voxel_probability_map.csv \
-  output_cropped_pcd:=elevation_cropped_map.pcd
+ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py \
+  session_dir:=$SESSION
 ```
 
 主要输出：
 
 ```text
-elevation_cropped_map.pcd
-elevation_map.csv
-elevation_map.pgm
-elevation_state_debug.pgm
-elevation_nav2_static_map.pgm
-elevation_nav2_static_map.yaml
-elevation_costmap.pgm
-elevation_costmap.yaml
+raycast_occupancy_grid.pgm
+raycast_occupancy_grid.yaml
+raycast_occupancy_grid.csv
 ```
 
 用于 Nav2 的最终栅格图是：
 
 ```text
-elevation_nav2_static_map.yaml
-elevation_nav2_static_map.pgm
+raycast_occupancy_grid.yaml
+raycast_occupancy_grid.pgm
 ```
 
-如果希望保留所有黄色不确定物体，只需把第 9 步的 `input_pcd` 改为 `cleaned_corrected_map.pcd`。如果没有运行第 8 步，可将 `input_pcd` 设为空字符串，让节点按 `poses_optimized.txt + keyframes/*.pcd` 重建输入，但这不会使用动态清理的概率辅助证据。
+`elevation_map_builder_launch.py` 仍保留，用于生成 2.5D 高程成本图（`elevation_costmap.pgm/yaml`、`elevation_map.csv`）做坡道/台阶感知，其 `elevation_nav2_static_map.yaml` 不再作为 Nav2 静态图使用。
 
 
 
@@ -189,5 +181,5 @@ elevation_nav2_static_map.pgm
 3. 位姿图优化
 4. 重建 corrected_map.pcd
 5. 动态候选清理
-6. 生成 elevation_nav2_static_map.yaml + .pgm
+6. 生成 raycast_occupancy_grid.yaml + .pgm
 ```

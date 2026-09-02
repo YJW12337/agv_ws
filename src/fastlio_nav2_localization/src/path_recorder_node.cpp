@@ -6,7 +6,7 @@
 //
 // 自动检测逻辑:
 //   - 收到非零 /cmd_vel → 自动开始录制
-//   - /cmd_vel 持续为 0 超过 idle_timeout → 自动停止并保存
+//   - 结束录制用手动服务 /path_recorder/finish (不用时间阈值)
 //
 // 服务 (兼容手动控制):
 //   /path_recorder/start      开始录制
@@ -91,6 +91,7 @@ static std::string latest_session_dir(const std::string& root) {
   while ((entry = readdir(dir)) != nullptr) {
     std::string name(entry->d_name);
     if (name == "." || name == "..") continue;
+    if (name == "导航log") continue;  // 跳过日志目录, 避免误判为最新 session
     std::string full = root + "/" + name;
     struct stat st;
     if (stat(full.c_str(), &st) != 0) continue;
@@ -163,7 +164,6 @@ public:
     }
     session_name_ = declare_parameter<std::string>("session_name", "");
     epsilon_      = declare_parameter<double>("simplify_epsilon", 0.02);
-    idle_timeout_ = declare_parameter<double>("idle_timeout", 3.0);
     auto_record_  = declare_parameter<bool>("auto_record", true);
 
     // ---- 日志 (输出到 地图文件夹/导航log) ----
@@ -222,7 +222,6 @@ private:
                   std::abs(msg->angular.z) > 0.01;
 
     if (moving) {
-      last_cmd_vel_time_ = now();
       if (!recording_ && !finished_) {
         // 检测到运动, 自动开始
         points_.clear();
@@ -242,7 +241,6 @@ private:
     recording_ = true;
     paused_    = false;
     finished_  = false;
-    last_cmd_vel_time_ = now();  // 防止被 idle 检测立即停止
     RCLCPP_INFO(get_logger(), "🔴 手动开始录制 — 请驾驶机器人");
     log_event("手动开始录制");
     res->success = true; res->message = "开始录制";
@@ -279,7 +277,6 @@ private:
                 std_srvs::srv::Trigger::Response::SharedPtr res) {
     recording_ = false; paused_ = false; finished_ = false;
     points_.clear(); simplified_.clear();
-    last_cmd_vel_time_ = rclcpp::Time(0);
     RCLCPP_INFO(get_logger(), "🗑 已清除");
     log_event("清除录制数据");
     res->success = true; res->message = "已清除";
@@ -305,22 +302,6 @@ private:
 
   // ======================== 定时录制 ========================
   void record_loop() {
-    // 自动停止检测: cmd_vel 无输入超过 idle_timeout
-    if (auto_record_ && recording_ && !paused_) {
-      if (last_cmd_vel_time_.nanoseconds() > 0) {
-        double idle = (now() - last_cmd_vel_time_).seconds();
-        if (idle > idle_timeout_) {
-          RCLCPP_INFO(get_logger(), "⏰ 人工控制已停止 %.1fs — 自动结束录制", idle);
-          log_event("人工控制停止 " + std::to_string(idle) + "s, 自动结束录制");
-          recording_ = false;
-          finished_  = true;
-          std::string msg;
-          do_finish(msg);
-          return;
-        }
-      }
-    }
-
     if (!recording_ || paused_) return;
 
     auto pose = get_robot_pose();
@@ -519,7 +500,7 @@ private:
 
   // ======================== 成员 ========================
   std::string robot_frame_, global_frame_, output_root_, session_name_;
-  double min_dist_, record_rate_, epsilon_, idle_timeout_;
+  double min_dist_, record_rate_, epsilon_;
   bool auto_record_;
   // 日志
   bool log_enabled_ = true;
@@ -529,7 +510,6 @@ private:
   std::vector<Pose> points_;
   std::vector<Pose> simplified_;
   std::string saved_path_;
-  rclcpp::Time last_cmd_vel_time_{0};
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

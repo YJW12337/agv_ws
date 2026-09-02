@@ -36,6 +36,9 @@ def generate_launch_description():
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
+    use_imu_fusion = LaunchConfiguration("use_imu_fusion")
+    ekf_config = LaunchConfiguration("ekf_config")
+    imu_republish_config = LaunchConfiguration("imu_republish_config")
     odom_bridge_enable_odom_input = LaunchConfiguration("odom_bridge_enable_odom_input")
     odom_bridge_publish_tf = LaunchConfiguration("odom_bridge_publish_tf")
     odom_bridge_publish_odom = LaunchConfiguration("odom_bridge_publish_odom")
@@ -103,8 +106,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
-            description="Nav2 静态地图 YAML。",
+            default_value=PathJoinSubstitution([session_dir, "raycast_occupancy_grid.yaml"]),
+            description="Nav2 静态地图 YAML（raycast 占用栅格图）。",
         ),
         DeclareLaunchArgument(
             "nav2_params_file",
@@ -163,6 +166,22 @@ def generate_launch_description():
             "start_local_tracking",
             default_value="false",
             description="方案一：BEVPlace verifier 直接发布 map->odom，默认关闭 TEASER 局部跟踪。",
+        ),
+        DeclareLaunchArgument(
+            "use_imu_fusion",
+            default_value="false",
+            description="启动 robot_localization EKF 融合轮速 + 雷达 IMU，输出含 roll/pitch/yaw 的 odom->base_footprint。"
+            "启用时需把底盘 turn_on_robot 以 publish_tf:=false 启动，避免与 EKF 的 TF 冲突。",
+        ),
+        DeclareLaunchArgument(
+            "ekf_config",
+            default_value=os.path.join(share_dir, "config", "robot_localization_ekf.yaml"),
+            description="robot_localization EKF 参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "imu_republish_config",
+            default_value=os.path.join(share_dir, "config", "imu_republish.yaml"),
+            description="rslidar IMU 轴转换 + 重发布参数文件。",
         ),
         DeclareLaunchArgument(
             "odom_bridge_enable_odom_input",
@@ -246,6 +265,9 @@ def generate_launch_description():
                     "publish_map_to_odom": False,
                     "allow_unverified_publish": False,
                     "auto_retry_until_localized": True,
+                    # 方案一/方案二都保持 True：
+                    #   方案一 (无 TEASER)：accept 后不设 localization_finished，持续按运动触发重新全局定位来纠偏。
+                    #   方案二 (TEASER)：等待 TEASER 局部跟踪接管后再休眠。
                     "require_local_tracking_accept": True,
                     "local_tracking_status_topic": "/fastlio_nav2/bevplace/local_tracking/status",
                 },
@@ -261,10 +283,16 @@ def generate_launch_description():
                 {
                     "session_dir": session_dir,
                     "registration_backend": "small_gicp",
-                    # 方案一：verifier 直接发布 map->odom TF，不再经过 TEASER 局部跟踪。
-                    "publish_map_to_odom": True,
-                    "enable_manual_initial_pose": False,
-                    "publish_localization_seed": False,
+                    # 方案一 (start_local_tracking=false)：verifier 直接发布 map->odom。
+                    # 方案二 (start_local_tracking=true)：verifier 只发种子给 TEASER，map->odom 由 TEASER 发布。
+                    "publish_map_to_odom": PythonExpression(
+                        ["'", start_local_tracking, "' == 'false'"]),
+                    # 方案一 (无 TEASER)：verifier 直接发布 map->odom，也由它处理 RViz 手动初值
+                    #   （/initialpose）。方案二 (TEASER)：手动初值由 TEASER 节点处理，这里关闭避免双重接管。
+                    "enable_manual_initial_pose": PythonExpression(
+                        ["'", start_local_tracking, "' == 'false'"]),
+                    "publish_localization_seed": PythonExpression(
+                        ["'", start_local_tracking, "' == 'true'"]),
                     "localization_seed_topic": "/fastlio_nav2/bevplace/local_tracking_seed",
                 },
             ],
@@ -298,6 +326,22 @@ def generate_launch_description():
                 },
             ],
             condition=IfCondition(start_local_tracking),
+        ),
+        Node(
+            package="fastlio_nav2_localization",
+            executable="imu_republish_node.py",
+            name="imu_republish_node",
+            output="screen",
+            parameters=[imu_republish_config],
+            condition=IfCondition(use_imu_fusion),
+        ),
+        Node(
+            package="robot_localization",
+            executable="ekf_node",
+            name="ekf_filter_node",
+            output="screen",
+            parameters=[ekf_config],
+            condition=IfCondition(use_imu_fusion),
         ),
         bevplace_rviz_direct,
         nav2_lifecycle_gate,

@@ -1,9 +1,11 @@
 /**:
   ros__parameters:
     feature_extract_enable: false
-    # 第一轮提高有效约束：先从 3 降到 2；若 LOW_EFFECTIVE_POINTS 仍多，再临时试 1。
+    # 直连建图点密度已足够（rotation_sigma≈0.1°），保留 1/2 降采样维持旋转可观测性。
     point_filter_num: 2
-    max_iteration: 3
+    # 建图 CPU 过载丢帧（5.6% 帧 >100ms、峰值 522ms）：每轮迭代是最贵部分，3→2 砍掉约 1/3
+    # 配准耗时，把处理时间基线压到 <100ms。直线走廊退化几何下 2 轮迭代已足够收敛。
+    max_iteration: 2
     filter_size_surf: 0.3
     filter_size_map: 0.3
     cube_side_length: 300.0

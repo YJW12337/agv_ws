@@ -17,6 +17,14 @@
 # 也可直接用 YAML 文件启动 (points_file 指定预编辑好的停靠点):
 #   ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
 #     points_file:=mapping_sessions/<session>/dock_points_<ts>.yaml
+#
+# 一条完整路线 + 沿途停靠点 (停靠点沿真实路线走, 复现弯道/绕障):
+#   1. 用 path_recorder 录一条完整路线 (遥控走完整圈) → recorded_path_*.yaml
+#   2. 用 add_current 在沿途每个停靠位置记下停靠点 → ~/save 保存
+#   3. 回放时指定路线 + 停靠点:
+#      ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
+#        route_file:=mapping_sessions/<session>/recorded_path_<ts>.yaml \
+#        points_file:=mapping_sessions/<session>/dock_points_<ts>.yaml
 # ============================================================================
 
 import os
@@ -32,6 +40,7 @@ def generate_launch_description():
     pkg_share = get_package_share_directory("fastlio_nav2_localization")
 
     points_file = LaunchConfiguration("points_file")
+    route_file = LaunchConfiguration("route_file")
     default_stay_sec = LaunchConfiguration("default_stay_sec")
     arrive_tolerance = LaunchConfiguration("arrive_tolerance")
     controller_type = LaunchConfiguration("controller_type")
@@ -49,6 +58,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "points_file", default_value="",
             description="预编辑停靠点 YAML 的完整路径 (空 = 不自动加载, 用 add_current 录点)."),
+        DeclareLaunchArgument(
+            "route_file", default_value="",
+            description="完整路线 (path_recorder 的 recorded_path YAML). 指定后停靠点沿路线走, 空=2点直线."),
         DeclareLaunchArgument(
             "default_stay_sec", default_value="5.0",
             description="默认停靠时长 (s)."),
@@ -96,9 +108,9 @@ def generate_launch_description():
                 "robot_frame": "base_footprint",
                 "global_frame": "map",
                 "points_file": points_file,
+                "route_file": route_file,
                 "default_stay_sec": default_stay_sec,
                 "arrive_tolerance": arrive_tolerance,
-                "arrive_yaw_tolerance": 0.25,
                 "dock_rate": 10.0,
                 "output_dir": os.path.expanduser("~/cleaner/mapping_sessions"),
             }],

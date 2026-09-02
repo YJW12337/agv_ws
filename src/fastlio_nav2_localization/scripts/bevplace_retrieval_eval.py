@@ -140,7 +140,13 @@ def evaluate(
     for begin in range(0, len(q_ids), chunk_size):
         end = min(begin + chunk_size, len(q_ids))
         chunk = q_desc[begin:end]
-        distances = np.sum((chunk[:, None, :] - db_desc[None, :, :]) ** 2, axis=2)
+        # 用矩阵乘法恒等式 ||a-b||^2 = ||a||^2 + ||b||^2 - 2·a·b，避免 materialize
+        # (chunk x db x dim) 的巨型中间张量：8192 维 × 2398 帧会 OOM (峰值 ~18.7 GiB)。
+        distances = (
+            np.sum(chunk ** 2, axis=1, keepdims=True)
+            + np.sum(db_desc ** 2, axis=1)[None, :]
+            - 2.0 * (chunk @ db_desc.T)
+        )
         for local_index, query_id in enumerate(q_ids[begin:end]):
             self_db_index = db_index_by_id.get(query_id) if exclude_same_numeric_id else None
             if self_db_index is not None:

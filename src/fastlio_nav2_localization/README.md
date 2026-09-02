@@ -22,7 +22,7 @@
 - `poses_optimized.txt`：优化后的关键帧位姿。
 - `keyframes/*.pcd`：关键帧点云。
 - `red_yellow_removed_map.pcd`：清理后的全局 PCD 地图。
-- `elevation_nav2_static_map_fixed.yaml`：Nav2 静态栅格地图。
+- `raycast_occupancy_grid.yaml`：Nav2 静态栅格地图（raycast 占用栅格图）。
 
 ## 节点清单
 
@@ -74,8 +74,21 @@
 ```bash
 colcon build --packages-select fastlio_nav2_localization --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-export SESSION=/home/lwm/clean_fastlio2/mapping_sessions/你的_session
+export SESSION=/home/yu/cleaner/mapping_sessions/你的_session   # 建图 session (含 poses_optimized.txt + keyframes/)
 ```
+
+### 准备 BEV 数据集（BEVPlace 定位前先跑一次）
+
+从建图 session 的 `poses_optimized.txt` + `keyframes/*.pcd` 生成 BEV 图片数据集（`A_all` / `B_no_ceiling` / `C_no_ground_no_ceiling` 三个 variant）：
+
+```bash
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION \
+  --output-dir $SESSION/bevplace_prepared_accum2 \
+  --accumulate-neighbor-keyframes 2
+```
+
+生成 `$SESSION/bevplace_prepared_accum2/A_all/` 等目录，供 BEVPlace 检索使用。
 
 BEVPlace++ A_all 自动定位 + Nav2（推荐）：
 
@@ -86,7 +99,7 @@ ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py \
 
 如需关闭 BEVPlace 专用 RViz，可追加 `bevplace_rviz:=false`；内层基础 bringup 的 `rviz:=false` 只用于避免重复启动 RViz。
 
-启动后会在收到足够点云时立即使用最新帧做 BEVPlace 检索和全局 small_gicp 验证。验证通过后将结果作为定位种子交给 `LOCAL_TRACKING`，后者每 `4 s` 使用 `last_map_T_odom × current_odom_T_lidar` 计算先验，在 `poses_optimized.txt` 中查找附近关键帧并用 GICP 校正 `map->odom`。RViz `/initialpose` 也直接进入同一套局部跟踪。BEVPlace 失败时不会重复计算同一位置，只有 odom 平移达到 `0.50 m` 或转角达到 `10°` 才使用最新点云重试。运行前 session 需要包含 `bevplace_prepared_accum2/A_all/`、`poses_optimized.txt`、`keyframes/`、`red_yellow_removed_map.pcd` 和 `elevation_nav2_static_map.yaml`。
+启动后会在收到足够点云时立即使用最新帧做 BEVPlace 检索和全局 small_gicp 验证。验证通过后将结果作为定位种子交给 `LOCAL_TRACKING`，后者每 `4 s` 使用 `last_map_T_odom × current_odom_T_lidar` 计算先验，在 `poses_optimized.txt` 中查找附近关键帧并用 GICP 校正 `map->odom`。RViz `/initialpose` 也直接进入同一套局部跟踪。BEVPlace 失败时不会重复计算同一位置，只有 odom 平移达到 `0.50 m` 或转角达到 `10°` 才使用最新点云重试。运行前 session 需要包含 `bevplace_prepared_accum2/A_all/`、`poses_optimized.txt`、`keyframes/`、`red_yellow_removed_map.pcd` 和 `raycast_occupancy_grid.yaml`。
 
 定位状态：
 
@@ -152,6 +165,90 @@ ros2 launch fastlio_nav2_localization fastlio_teaser_localization_launch.py sess
 ```bash
 ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py session_dir:=$SESSION
 ```
+
+## 示教复现与停靠点
+
+teach-and-repeat 三个节点：
+
+| 节点 | 作用 | 说明 |
+| --- | --- | --- |
+| `path_recorder` | 录路线 | 遥控走一圈, 采样 TF 位姿存 YAML（`recorded_path_*.yaml`） |
+| `path_follower` | 跟踪回放 | 沿 `/teach_path` 走（RPP/Stanley/纯跟踪），点云急停 |
+| `waypoint_docking` | 停靠点编排 | 复用 `path_follower`，依次去点 + 停靠计时 |
+
+### 1. 录一条完整路线
+
+```bash
+ros2 launch fastlio_nav2_localization path_recorder_launch.py
+# 遥控走一圈 (检测到 /cmd_vel 自动开始); 走完手动结束并保存:
+ros2 service call /path_recorder/finish std_srvs/srv/Trigger
+```
+
+### 2. 路径复现（回放单条路线）
+
+```bash
+ros2 launch fastlio_nav2_localization path_replay_launch.py \
+  path_file:=mapping_sessions/<session>/recorded_path_<ts>.yaml
+```
+
+启动后 `path_loader` 加载 YAML → 发布到 `/teach_path` → 自动调 `/path_follower/start_follow` 开始跟踪。也可手动控制：
+
+```bash
+ros2 service call /path_follower/start_follow std_srvs/srv/Trigger   # 开始/重新开始跟踪
+ros2 service call /path_follower/pause std_srvs/srv/Trigger          # 暂停
+ros2 service call /path_follower/resume std_srvs/srv/Trigger         # 恢复
+ros2 service call /path_follower/stop std_srvs/srv/Trigger           # 停止
+```
+
+### 3. 一键录制：完整路线 + 沿途停靠点
+
+```bash
+ros2 launch fastlio_nav2_localization teach_record_launch.py
+# 遥控走完整圈 (自动开始录路线), 途中每个停靠位置停一下:
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger
+# 走完手动结束路线:
+ros2 service call /path_recorder/finish std_srvs/srv/Trigger
+# 停靠点保存:
+ros2 service call /waypoint_docking/save std_srvs/srv/Trigger
+```
+
+### 4. 停靠点回放（沿路线依次停靠）
+
+停靠点沿真实路线走（复现弯道/绕障），而不是两点直线：
+
+```bash
+ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
+  route_file:=mapping_sessions/<session>/recorded_path_<ts>.yaml \
+  points_file:=mapping_sessions/<session>/dock_points_<ts>.yaml
+ros2 service call /waypoint_docking/start std_srvs/srv/Trigger
+```
+
+`route_file` 为空时退化为两点直线导航。停靠点 YAML 里会记录 `route_file`，下次 `~/load` 自动带路线。
+
+### 服务指令速查
+
+`waypoint_docking`（`/waypoint_docking/*`）：
+
+| 服务 | 类型 | 说明 |
+| --- | --- | --- |
+| `~/start` | Trigger | 按列表顺序依次停靠（全部点） |
+| `~/start_selected` | `StartSelected` | 选择指定序号停靠，1-based（`{indices: [2, 5]}`） |
+| `~/stop` | Trigger | 停止整个流程 |
+| `~/skip` | Trigger | 跳过当前停靠（提前去下一点） |
+| `~/pause` / `~/resume` | Trigger | 暂停 / 恢复 |
+| `~/add_current` | Trigger | 记录当前位姿为停靠点 |
+| `~/save` / `~/load` | Trigger | 保存 / 加载停靠点 YAML |
+| `~/list` / `~/clear` / `~/remove_last` | Trigger | 查看 / 清空 / 删最后一个 |
+
+```bash
+ros2 service call /waypoint_docking/start std_srvs/srv/Trigger
+ros2 service call /waypoint_docking/skip std_srvs/srv/Trigger
+ros2 service call /waypoint_docking/start_selected \
+  fastlio_nav2_localization/srv/StartSelected "{indices: [2, 5]}"
+```
+
+`path_recorder`（`/path_recorder/*`）：`~/start` / `~/pause` / `~/finish` / `~/clear` / `~/get_path`。
+`path_follower`（`/path_follower/*`）：`~/start_follow` / `~/stop` / `~/pause` / `~/resume`。
 
 ## TF 和话题约定
 

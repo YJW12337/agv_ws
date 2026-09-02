@@ -47,6 +47,7 @@ def generate_launch_description():
     control_diagnostics_path = LaunchConfiguration("control_diagnostics_path")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
     robot_cmd_vel_topic = LaunchConfiguration("robot_cmd_vel_topic")
+    publish_tf = LaunchConfiguration("publish_tf")
     start_rslidar = LaunchConfiguration("start_rslidar")
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_odom_bridge = LaunchConfiguration("start_odom_bridge")
@@ -79,8 +80,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map_fixed.yaml"]),
-            description="Nav2 map_server 加载的高程静态地图 yaml。",
+            default_value=PathJoinSubstitution([session_dir, "raycast_occupancy_grid.yaml"]),
+            description="Nav2 map_server 加载的 raycast 占用栅格图 yaml。",
         ),
         DeclareLaunchArgument("teaser_config", default_value=default_teaser_config),
         DeclareLaunchArgument(
@@ -134,6 +135,11 @@ def generate_launch_description():
             default_value="/cmd_vel",
             description="转发给 turn_on_robot 的速度控制话题。",
         ),
+        DeclareLaunchArgument(
+            "publish_tf",
+            default_value="true",
+            description="turn_on_robot 是否广播 odom->base_footprint TF；EKF 融合模式设 false 由 EKF 接管。",
+        ),
         DeclareLaunchArgument("start_rslidar", default_value="true"),
         DeclareLaunchArgument("start_fastlio", default_value="false", description="raw-rslidar 模式默认不启动 FAST-LIO。"),
         DeclareLaunchArgument("start_odom_bridge", default_value="false", description="raw-rslidar 模式默认不启动 FAST-LIO odom/点云桥接。"),
@@ -176,6 +182,7 @@ def generate_launch_description():
                         control_diagnostics_path, value_type=str
                     ),
                     "control_diagnostics_flush_each_row": True,
+                    "publish_tf": ParameterValue(publish_tf, value_type=bool),
                 }
             ],
             remappings=[

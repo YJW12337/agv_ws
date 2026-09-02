@@ -66,8 +66,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map_fixed.yaml"]),
-            description="RViz /map 显示使用的 Nav2 静态地图 yaml。",
+            default_value=PathJoinSubstitution([session_dir, "raycast_occupancy_grid.yaml"]),
+            description="RViz /map 显示使用的 Nav2 静态地图 yaml（raycast 占用栅格图）。",
         ),
         DeclareLaunchArgument("fastlio_odom_topic", default_value="/Odometry"),
         DeclareLaunchArgument("pointcloud_topic", default_value="/cloud_registered_imu"),

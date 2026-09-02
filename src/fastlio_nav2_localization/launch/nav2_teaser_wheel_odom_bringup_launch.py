@@ -69,8 +69,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
-            description="Nav2 map_server 加载的高程静态地图 yaml。",
+            default_value=PathJoinSubstitution([session_dir, "raycast_occupancy_grid.yaml"]),
+            description="Nav2 map_server 加载的 raycast 占用栅格图 yaml。",
         ),
         DeclareLaunchArgument("teaser_config", default_value=default_teaser_config),
         DeclareLaunchArgument(

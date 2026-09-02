@@ -21,7 +21,6 @@
 sudo ip link set can0 down
 sudo ip link set can0 type can bitrate 500000
 sudo ip link set can0 up
-ip -d link show can0
 
 # ----- 底盘驱动 (轮速 odom + 电机控制) -----
 # 启动后发布 /odom + odom→base_footprint TF, 订阅 /cmd_vel 驱动电机
@@ -54,12 +53,21 @@ cd ~/cleaner
 # ----------------------------------------------------------------------------
 # A. 在线 SLAM 采集 (在机器人上)
 # ----------------------------------------------------------------------------
-# 启动 FAST-LIO 建图 + 关键帧保存, 手动遥控走遍所有区域.
-ros2 launch fastlio_loop_backend rsairy_fastlio_loop_launch.py \
+# 启动 FAST-LIO 直连建图 + 关键帧保存, 手动遥控走遍所有区域.
+# 用直连 launch (rsairy_mapping); 不要用 rsairy_fastlio_loop_launch ——
+#   后者走 rsairy_to_livox_bridge, 桥接 point_filter_num=2 × FAST-LIO=10
+#   把点云砍到 1/20, 退化走廊里旋转不可观测, 建图漂移 ~7m。
+ros2 launch fast_lio rsairy_mapping.launch.py \
   output_dir:=mapping_sessions/2026-XX-XX_XX-XX-XX
 
+# 建图操作要点 (把漂移压到回环后端能闭合的 2m 以内):
+#   1. 全程速度 ≤ 0.1 m/s (别急, 参考 07-18 好图是 0.07 m/s)
+#   2. 拐角/坡道处原地转 90°, 有条件时车头横向扫一段
+#   3. 走闭合回环; 中途每走一小圈就回到起点闭合一次, 别一条直线往返
+#   4. 坡道上下各慢扫一遍 (z 上下 7~9m 的坡道是主要漂移源)
+
 # 走完后 Ctrl+C. 产出:
-#   keyframes/000000.pcd ... 000NNN.pcd   (384 帧左右)
+#   keyframes/000000.pcd ... 000NNN.pcd   (关键帧)
 #   poses_raw.txt                          (原始位姿)
 
 # ----------------------------------------------------------------------------
@@ -77,7 +85,8 @@ ros2 launch fastlio_loop_backend map_rebuilder_launch.py \
 # 需要 CUDA PyTorch, 在工作站 GPU 上跑.
 python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
   --session-dir $SESSION \
-  --variant A_all
+  --output-dir $SESSION/bevplace_prepared_accum2 \
+  --accumulate-neighbor-keyframes 2
 # 产出: bevplace_prepared_accum2/A_all/
 
 # Step 3: BEVPlace++ 回环检测 + GICP 几何验证 + GTSAM 位姿图优化 (一键)
@@ -657,8 +666,35 @@ ros2 launch cover bringup_all_launch.py \
 #   bringup_all_launch.py                        ← odom+传感器+Nav2 一键启动
 
 SESSION=mapping_sessions/2026-07-18_14-39-09
-ros2 launch fastlio_nav2_bringup nav2_bevplace_navigation.launch.py \
-  session_dir:=$SESSION
-  
-ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py   start_nav2:=true   start_nav2_navigation:=false   session_dir:=mapping_sessions/2026-07-18_14-39-09
+ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py \
+  start_nav2:=true \
+  start_nav2_navigation:=false \
+  session_dir:=mapping_sessions/2026-08-27_10-33-50
+
+ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py \
+  start_nav2:=true \
+  start_nav2_navigation:=false \
+  session_dir:=mapping_sessions/2026-08-27_10-33-50 \
+  start_local_tracking:=true
+
+#录制路径和停靠点
+ros2 launch fastlio_nav2_localization teach_record_launch.py
+
+# 遥控走完整圈 —— 一动就自动开始录路线
+# 途中每个停靠位置：
+ros2 service call /waypoint_docking/add_current std_srvs/srv/Trigger
+
+# 走完手动结束路线：
+ros2 service call /path_recorder/finish std_srvs/srv/Trigger
+
+# 停靠点保存：
+ros2 service call /waypoint_docking/save std_srvs/srv/Trigger
+
+
+ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
+  route_file:=mapping_sessions/<session>/recorded_path_<ts>.yaml \
+  points_file:=mapping_sessions/导航log/dock_points_2026-08-17_15-09-32.yaml \
+  max_speed:=0.5 
+ros2 service call /waypoint_docking/start std_srvs/srv/Trigger
+
 

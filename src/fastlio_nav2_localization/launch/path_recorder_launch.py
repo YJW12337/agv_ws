@@ -44,10 +44,7 @@ def generate_launch_description():
             description="Douglas-Peucker simplification epsilon (m)."),
         DeclareLaunchArgument(
             "auto_record", default_value="true",
-            description="Auto-detect human control from /cmd_vel."),
-        DeclareLaunchArgument(
-            "idle_timeout", default_value="3.0",
-            description="Auto-stop after cmd_vel idle (seconds)."),
+            description="Auto-detect human control from /cmd_vel (开始录制)."),
         DeclareLaunchArgument(
             "output_dir",
             default_value=os.path.expanduser("~/cleaner/mapping_sessions"),
@@ -71,7 +68,6 @@ def generate_launch_description():
                 "min_point_distance": LaunchConfiguration("min_point_distance"),
                 "simplify_epsilon": LaunchConfiguration("simplify_epsilon"),
                 "auto_record": LaunchConfiguration("auto_record"),
-                "idle_timeout": LaunchConfiguration("idle_timeout"),
                 "output_dir": LaunchConfiguration("output_dir"),
                 "session_name": LaunchConfiguration("session_name"),
                 "log_enabled": LaunchConfiguration("log_enabled"),

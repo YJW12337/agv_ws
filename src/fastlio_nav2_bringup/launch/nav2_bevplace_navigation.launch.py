@@ -46,6 +46,7 @@ def generate_launch_description():
     start_localization = LaunchConfiguration("start_localization")
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
+    use_imu_fusion = LaunchConfiguration("use_imu_fusion")
     start_nav2 = LaunchConfiguration("start_nav2")
     nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
@@ -155,9 +156,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "map",
             default_value=PathJoinSubstitution(
-                [session_dir, "elevation_nav2_static_map.yaml"]
+                [session_dir, "raycast_occupancy_grid.yaml"]
             ),
-            description="map_server 加载的静态地图 YAML。",
+            description="map_server 加载的 raycast 占用栅格图 YAML。",
         ),
         DeclareLaunchArgument(
             "params_file",
@@ -217,6 +218,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument("start_local_tracking", default_value="true"),
+        DeclareLaunchArgument(
+            "use_imu_fusion",
+            default_value="false",
+            description="启动 robot_localization EKF 融合轮速 + 雷达 IMU。"
+            "启用时需把底盘 turn_on_robot 以 publish_tf:=false 启动。",
+        ),
         DeclareLaunchArgument("start_nav2", default_value="true"),
         DeclareLaunchArgument(
             "nav2_tf_wait_timeout_sec",
@@ -264,6 +271,7 @@ def generate_launch_description():
                         "start_fastlio": start_fastlio,
                         "start_nav2": "false",
                         "start_local_tracking": start_local_tracking,
+                        "use_imu_fusion": use_imu_fusion,
                         "bevplace_rviz": "false",
                         "navigation_log_name": navigation_log_name,
                     }.items(),

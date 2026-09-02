@@ -212,6 +212,7 @@ install(PROGRAMS
   scripts/bevplace_prepare_dataset.py
   scripts/bevplace_retrieval_eval.py
   scripts/path_loader.py
+  scripts/imu_republish_node.py
   scripts/rviz2_gl3plus_wrapper.sh
   DESTINATION lib/${PROJECT_NAME}
 )

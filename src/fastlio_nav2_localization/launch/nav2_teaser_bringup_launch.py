@@ -217,8 +217,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "map",
-            default_value=PathJoinSubstitution([session_dir, "elevation_nav2_static_map.yaml"]),
-            description="Nav2 map_server 加载的高程静态地图 yaml；默认使用与在线 -Z 前、-X 左轴向一致的 fixed 图。",
+            default_value=PathJoinSubstitution([session_dir, "raycast_occupancy_grid.yaml"]),
+            description="Nav2 map_server 加载的 raycast 占用栅格图 yaml。",
         ),
         DeclareLaunchArgument(
             "nav2_params_file",

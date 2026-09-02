@@ -77,6 +77,7 @@ static std::string latest_session_dir(const std::string& root) {
   while ((entry = readdir(dir)) != nullptr) {
     std::string name(entry->d_name);
     if (name == "." || name == "..") continue;
+    if (name == "导航log") continue;  // 跳过日志目录, 避免误判为最新 session
     std::string full = root + "/" + name;
     struct stat st;
     if (stat(full.c_str(), &st) != 0) continue;
@@ -106,8 +107,8 @@ public:
     robot_frame_  = declare_parameter<std::string>("robot_frame", "base_footprint");
     global_frame_ = declare_parameter<std::string>("global_frame", "map");
     points_file_  = declare_parameter<std::string>("points_file", "");
+    route_file_   = declare_parameter<std::string>("route_file", "");
     arrive_tol_   = declare_parameter<double>("arrive_tolerance", 0.2);
-    arrive_yaw_tol_ = declare_parameter<double>("arrive_yaw_tolerance", 0.25);
     default_stay_ = declare_parameter<double>("default_stay_sec", 5.0);
     dock_rate_    = declare_parameter<double>("dock_rate", 10.0);
     output_root_  = declare_parameter<std::string>(
@@ -163,13 +164,21 @@ public:
                                std::bind(&WaypointDockingNode::dock_loop, this));
 
     // ---- 启动时若指定了文件则自动加载 ----
+    if (!route_file_.empty()) {
+      load_route(route_file_);
+    }
     if (!points_file_.empty()) {
       load_from_file(points_file_);
     }
+    if (!route_.empty() && !points_.empty()) {
+      snap_dock_points_to_route();
+    }
 
+    std::string route_note = route_.empty()
+        ? "" : (std::to_string(route_.size()) + " 点路线 + ");
     RCLCPP_INFO(get_logger(),
-      "WaypointDocking 就绪 — %zu 个停靠点, 到达判定 %.2fm, 默认停靠 %.1fs",
-      points_.size(), arrive_tol_, default_stay_);
+      "WaypointDocking 就绪 — %zu 个停靠点, %s到达判定 %.2fm, 默认停靠 %.1fs",
+      points_.size(), route_note.c_str(), arrive_tol_, default_stay_);
   }
 
 private:
@@ -355,8 +364,8 @@ private:
         auto pose = get_pose();
         if (!pose) return;
         double d = dist(pose->x, pose->y, target_.x, target_.y);
-        double dy = norm_angle(target_.yaw - pose->yaw);
-        if (d < arrive_tol_ && std::fabs(dy) < arrive_yaw_tol_) {
+        // 只判位置 (与底层 path_follower 一致), 不判车头朝向, 避免 yaw 误差导致卡住不去下一个点.
+        if (d < arrive_tol_) {
           // 到达 → 停靠
           state_ = State::DOCKING;
           dock_start_ = now();
@@ -414,23 +423,39 @@ private:
     path.header.stamp = now();
     path.header.frame_id = global_frame_;
 
-    // 起点 = 当前位姿
-    geometry_msgs::msg::PoseStamped p1;
-    p1.header = path.header;
-    p1.pose.position.x = pose->x;
-    p1.pose.position.y = pose->y;
-    p1.pose.orientation = yaw_to_quat(pose->yaw);
-    path.poses.push_back(p1);
+    // 有完整路线 → 沿路线走子段 (复现真实弯道/绕障); 无路线 → 2 点直线.
+    if (!route_.empty()) {
+      if (dock_route_idx_.size() != points_.size()) snap_dock_points_to_route();
+      size_t to = dock_route_idx_[current_idx_];
 
-    // 终点 = 停靠点 (带朝向, path_follower 到达时会对齐)
-    geometry_msgs::msg::PoseStamped p2;
-    p2.header = path.header;
-    p2.pose.position.x = target.x;
-    p2.pose.position.y = target.y;
-    p2.pose.orientation = yaw_to_quat(target.yaw);
-    path.poses.push_back(p2);
+      // 起点 = 当前位姿, 路线子段从机器人当前位置沿路线向前走.
+      // 不能用"上一个停靠点吸附到的路线顶点"作为起点: 上一个停靠点可能落在路线线段中间,
+      // 吸附到线段起点顶点后, 该顶点在机器人身后, 会导致路径先回头 180° 再折返 (绕圈).
+      size_t from = route_index_after_pose(*pose, to);
 
+      append_pose(path, pose->x, pose->y, pose->yaw);
+      for (size_t i = from; i <= to && i < route_.size(); ++i) {
+        append_pose(path, route_[i].x, route_[i].y, route_[i].yaw);
+      }
+      // 终点 = 停靠点精确坐标 (对齐朝向).
+      append_pose(path, target.x, target.y, target.yaw);
+      teach_path_pub_->publish(path);
+      return;
+    }
+
+    // 直线模式 (无路线)
+    append_pose(path, pose->x, pose->y, pose->yaw);
+    append_pose(path, target.x, target.y, target.yaw);
     teach_path_pub_->publish(path);
+  }
+
+  static void append_pose(nav_msgs::msg::Path& path, double x, double y, double yaw) {
+    geometry_msgs::msg::PoseStamped ps;
+    ps.header = path.header;
+    ps.pose.position.x = x;
+    ps.pose.position.y = y;
+    ps.pose.orientation = yaw_to_quat(yaw);
+    path.poses.push_back(ps);
   }
 
   // fire-and-forget: 只发请求不阻塞等响应.
@@ -462,6 +487,75 @@ private:
   }
 
   // ======================== YAML 加载/保存 ========================
+  // 加载完整路线 (path_recorder 生成的 recorded_path YAML).
+  bool load_route(const std::string& path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return false;
+    route_.clear();
+    std::string line;
+    while (std::getline(f, line)) {
+      // recorded_path 条目: "- [x, y, yaw, timestamp_sec]"
+      size_t lb = line.find('[');
+      size_t rb = line.find(']');
+      if (lb == std::string::npos || rb == std::string::npos || rb <= lb) continue;
+      std::string inner = line.substr(lb + 1, rb - lb - 1);
+      std::vector<double> vals;
+      std::stringstream ss(inner);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        try { vals.push_back(std::stod(tok)); }
+        catch (...) { continue; }
+      }
+      if (vals.size() < 3) continue;
+      route_.push_back({vals[0], vals[1], vals[2]});
+    }
+    RCLCPP_INFO(get_logger(), "🛣 加载路线 %zu 点: %s", route_.size(), path.c_str());
+    return !route_.empty();
+  }
+
+  // 把每个停靠点映射到路线上最近点的索引.
+  void snap_dock_points_to_route() {
+    dock_route_idx_.assign(points_.size(), 0);
+    for (size_t i = 0; i < points_.size(); ++i) {
+      size_t best = 0;
+      double bd = 1e18;
+      for (size_t j = 0; j < route_.size(); ++j) {
+        double d = dist(points_[i].x, points_[i].y, route_[j].x, route_[j].y);
+        if (d < bd) { bd = d; best = j; }
+      }
+      dock_route_idx_[i] = best;
+    }
+    RCLCPP_INFO(get_logger(), "🔗 已把 %zu 个停靠点映射到路线", points_.size());
+  }
+
+  // 找路线中应从机器人当前位置之后开始跟随的第一个顶点索引.
+  // 取离机器人最近的路线线段 (i,i+1) 的前向端点 i+1, 避免路径回头去机器人身后的顶点
+  // (纯跟踪追车后的点会 180° 折返/绕圈).
+  size_t route_index_after_pose(const Pose& pose, size_t to) const {
+    if (to == 0 || route_.size() < 2) return 0;
+    size_t best_i = 0;
+    double best_d2 = 1e18;
+    for (size_t i = 0; i < to && i + 1 < route_.size(); ++i) {
+      double d2 = point_seg_dist2(pose.x, pose.y,
+                                  route_[i].x, route_[i].y,
+                                  route_[i + 1].x, route_[i + 1].y);
+      if (d2 < best_d2) { best_d2 = d2; best_i = i; }
+    }
+    return std::min(best_i + 1, to);
+  }
+
+  // 点到线段的最短距离平方.
+  static double point_seg_dist2(double px, double py,
+                                double ax, double ay, double bx, double by) {
+    double abx = bx - ax, aby = by - ay;
+    double apx = px - ax, apy = py - ay;
+    double len2 = abx * abx + aby * aby;
+    double t = (len2 > 1e-12) ? (apx * abx + apy * aby) / len2 : 0.0;
+    t = std::max(0.0, std::min(1.0, t));
+    double dx = px - (ax + t * abx), dy = py - (ay + t * aby);
+    return dx * dx + dy * dy;
+  }
+
   bool load_from_file(const std::string& path) {
     std::ifstream f(path);
     if (!f.is_open()) return false;
@@ -469,6 +563,16 @@ private:
     points_.clear();
     std::string line;
     while (std::getline(f, line)) {
+      // route_file 字段: 顺带加载完整路线
+      if (line.find("route_file:") != std::string::npos) {
+        size_t a = line.find('"');
+        size_t b = line.rfind('"');
+        if (a != std::string::npos && b != std::string::npos && b > a) {
+          std::string rf = line.substr(a + 1, b - a - 1);
+          if (!rf.empty()) { route_file_ = rf; load_route(rf); }
+        }
+        continue;
+      }
       // 找 "- [x, y, yaw, stay]" 或 "- [x, y, yaw]"
       size_t lb = line.find('[');
       size_t rb = line.find(']');
@@ -489,6 +593,7 @@ private:
                   (vals.size() >= 4) ? vals[3] : default_stay_};
       points_.push_back(p);
     }
+    if (!route_.empty() && !points_.empty()) snap_dock_points_to_route();
     publish_markers();
     RCLCPP_INFO(get_logger(), "📂 加载 %zu 个停靠点: %s", points_.size(), path.c_str());
     return true;
@@ -516,6 +621,8 @@ private:
     f << "  ros__parameters:\n";
     f << "    global_frame: \"" << global_frame_ << "\"\n";
     f << "    default_stay_sec: " << default_stay_ << "\n";
+    if (!route_file_.empty())
+      f << "    route_file: \"" << route_file_ << "\"\n";
     f << "    dock_points:\n";
     for (const auto& p : points_)
       f << "      - [" << std::fixed << std::setprecision(3)
@@ -596,12 +703,6 @@ private:
     return std::hypot(x2 - x1, y2 - y1);
   }
 
-  static double norm_angle(double a) {
-    while (a >  M_PI) a -= 2.0 * M_PI;
-    while (a < -M_PI) a += 2.0 * M_PI;
-    return a;
-  }
-
   static geometry_msgs::msg::Quaternion yaw_to_quat(double yaw) {
     geometry_msgs::msg::Quaternion q;
     q.z = std::sin(yaw * 0.5);
@@ -621,10 +722,12 @@ private:
   }
 
   // ======================== 成员 ========================
-  std::string robot_frame_, global_frame_, points_file_, output_root_, session_name_;
-  double arrive_tol_, arrive_yaw_tol_, default_stay_, dock_rate_;
+  std::string robot_frame_, global_frame_, points_file_, route_file_, output_root_, session_name_;
+  double arrive_tol_, default_stay_, dock_rate_;
 
   std::vector<DockPoint> points_;
+  std::vector<Pose> route_;               // 完整路线 (route_file 加载)
+  std::vector<size_t> dock_route_idx_;    // 每个停靠点在 route_ 中的最近索引
   std::vector<int> active_indices_;   // 本次执行要去的点 (0-based, 指向 points_)
   int active_pos_ = 0;                // 在 active_indices_ 里的当前位置
   int current_idx_ = 0;               // points_ 里的当前点索引 (显示/访问用)

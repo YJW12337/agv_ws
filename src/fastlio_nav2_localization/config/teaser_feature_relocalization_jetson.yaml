@@ -141,7 +141,7 @@ teaser_feature_relocalization_node:
     constrain_registration_to_ground_vehicle: true
     planar_map_odom_z: 0.0
     enable_passable_area_check: false
-    passable_map_yaml: elevation_nav2_static_map.yaml
+    passable_map_yaml: raycast_occupancy_grid.yaml
     passable_robot_radius_m: 0.35
     passable_sample_step_m: 0.15
     passable_min_free_ratio: 0.90

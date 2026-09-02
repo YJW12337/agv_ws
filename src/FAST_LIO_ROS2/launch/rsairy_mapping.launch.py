@@ -61,6 +61,8 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     runtime_logger_config = LaunchConfiguration("runtime_logger_config")
     enable_runtime_logger = LaunchConfiguration("enable_runtime_logger")
+    keyframe_config = LaunchConfiguration("keyframe_config")
+    enable_keyframe_saver = LaunchConfiguration("enable_keyframe_saver")
     output_root_dir = LaunchConfiguration("output_root_dir")
     session_name = LaunchConfiguration("session_name")
     output_dir = LaunchConfiguration("output_dir")
@@ -114,6 +116,16 @@ def generate_launch_description():
             description="启动 FAST-LIO 运行与建图质量 CSV 记录节点。",
         ),
         DeclareLaunchArgument(
+            "keyframe_config",
+            default_value=os.path.join(backend_share, "config", "keyframe_saver.yaml"),
+            description="关键帧保存节点配置，直连建图也保存关键帧供离线 BEVPlace 回环。",
+        ),
+        DeclareLaunchArgument(
+            "enable_keyframe_saver",
+            default_value="true",
+            description="启动关键帧保存节点；关闭后无法做离线回环检测。",
+        ),
+        DeclareLaunchArgument(
             "output_root_dir",
             default_value="mapping_sessions",
             description="建图或导航运行 session 的根目录。",
@@ -138,6 +150,21 @@ def generate_launch_description():
             condition=IfCondition(start_rslidar),
         ),
         OpaqueFunction(function=create_fastlio_node),
+        Node(
+            package="fastlio_loop_backend",
+            executable="keyframe_saver_node",
+            name="keyframe_saver_node",
+            output=output,
+            parameters=[
+                keyframe_config,
+                {
+                    "output_root_dir": output_root_dir,
+                    "session_name": session_name,
+                    "output_dir": output_dir,
+                },
+            ],
+            condition=IfCondition(enable_keyframe_saver),
+        ),
         Node(
             package="fastlio_loop_backend",
             executable="fastlio_runtime_logger_node",

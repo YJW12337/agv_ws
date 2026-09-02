@@ -37,7 +37,7 @@ bool g_can_rx_enable = true;
 #define FRAME_TAIL         0x7D
 #define SEND_DATA_CHECK    1
 #define READ_DATA_CHECK    0
-#define Wheel_distance     0.544f
+#define Wheel_distance     0.438f
 #define Wheel_Diameter     0.21f
 #define Motor_Gear_Ratio   20
 #define Motor_Pole_Pair    5
@@ -82,7 +82,19 @@ const float MAX_DUTY = 1000.0f;   // 占空比上限（绝大多数电机是 100
 const float MIN_DUTY = -1000.0f;
 const float DUTY_GAIN = 750.0f;
 // 在全局区添加（放在宏定义附近即可）
-const float turn_scale = 0.2f;  // 转弯/旋转占空比减半
+// 转弯/旋转占空比增益。0.2 曾把纯旋转占空比砍到 1.4% 导致轮子完全不动，改回 1.0。
+// 可通过 ROS 参数 turn_scale 启动时调整，无需重编译。
+float turn_scale = 1.0f;
+
+// 左右轮比例增益补偿。实测（8/21~8/22 诊断 CSV）：
+// 0.945 时右轮在常速前进/后退下仍比左轮慢约 0.5~2.5%，补偿应略放大到 0.95。
+// 可通过 ROS 参数 right_wheel_gain 启动时调整，无需重编译。
+float right_wheel_gain = 1.5f;
+
+// 右轮倒车死区补偿：右轮死区比左轮小，低速倒车时右轮先转/转更快导致倒车跑偏。
+// 只在倒车方向施加，且随速度线性衰减到 gate 处归零，避免常速倒车被过度修正。
+float right_deadzone_rev = 6.0f;   // 倒车死区偏移（占空比单位，满量程 ±1000）
+float deadzone_gate_duty = 50.0f;  // 偏移生效的速度上限（占空比），超过则偏移为 0
 
 // CAN 接收线程与 ROS 回调线程之间通过原子量传递最新电机反馈。
 std::atomic<int32_t> latest_left_erpm{0};
@@ -120,6 +132,8 @@ SendData Send_Data_MotorHeartbit;
 rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
 rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
 std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
+// EKF 融合模式下由 robot_localization 广播 odom->base_footprint，这里停发 TF 避免冲突。
+bool publish_tf = true;
 
 // 电机回传速度为大端 32 位 ERPM，先完整恢复再换算成轮边线速度。
 int32_t Decode_Motor_Erpm(const struct can_frame & frame)
@@ -395,10 +409,22 @@ void Cmd_Vel_To_Duty(float *target_left_duty, float *target_right_duty, const ge
 
     float delta = (wz * Wheel_distance / 2.0f) * turn_scale;
     float left_vel  = vx + delta;
-    float right_vel = vx - delta;
+    float right_vel = (vx - delta) * right_wheel_gain;
     // 速度 → 占空比增益（调这个改变动力）
     *target_left_duty  = left_vel  * DUTY_GAIN;
     *target_right_duty = right_vel * DUTY_GAIN;
+
+    // 右轮倒车死区补偿：只在倒车方向施加，偏移随速度线性衰减到 gate 处归零。
+    if (*target_right_duty < 0.0f) {
+      const float mag = -*target_right_duty;
+      const float scale = std::clamp(1.0f - mag / deadzone_gate_duty, 0.0f, 1.0f);
+      const float offset = right_deadzone_rev * scale;
+      if (mag > offset) {
+        *target_right_duty += offset;
+      } else {
+        *target_right_duty = 0.0f;
+      }
+    }
 
     // 限幅
     *target_left_duty  = std::clamp(*target_left_duty, MIN_DUTY, MAX_DUTY);
@@ -695,25 +721,28 @@ void publish_odom_from_can()
     odom_msg.pose.covariance[0] = 0.1;
     odom_msg.pose.covariance[7] = 0.1;
     odom_msg.pose.covariance[14] = 0.1;
-    odom_msg.twist.covariance[0] = 0.1;
-    odom_msg.twist.covariance[7] = 0.1;
+    odom_msg.twist.covariance[0] = 0.1;   // vx（前进线速度）
+    odom_msg.twist.covariance[35] = 0.1;  // vyaw（绕 z 角速度）——EKF 只用 vx+vyaw，之前误填成 vy([7])
 
     // 发布
     odom_pub->publish(odom_msg);
 
     // ---- 广播 odom → base_footprint TF (AMCL 运动预测需要) ----
-    geometry_msgs::msg::TransformStamped tf_msg;
-    tf_msg.header.stamp = current_time;
-    tf_msg.header.frame_id = "odom";
-    tf_msg.child_frame_id = "base_footprint";
-    tf_msg.transform.translation.x = odom_x;
-    tf_msg.transform.translation.y = odom_y;
-    tf_msg.transform.translation.z = 0.0;
-    tf_msg.transform.rotation.w = qw;
-    tf_msg.transform.rotation.x = qx;
-    tf_msg.transform.rotation.y = qy;
-    tf_msg.transform.rotation.z = qz;
-    tf_broadcaster->sendTransform(tf_msg);
+    // EKF 融合模式 (publish_tf=false) 下由 robot_localization 广播，这里停发避免冲突。
+    if (publish_tf) {
+      geometry_msgs::msg::TransformStamped tf_msg;
+      tf_msg.header.stamp = current_time;
+      tf_msg.header.frame_id = "odom";
+      tf_msg.child_frame_id = "base_footprint";
+      tf_msg.transform.translation.x = odom_x;
+      tf_msg.transform.translation.y = odom_y;
+      tf_msg.transform.translation.z = 0.0;
+      tf_msg.transform.rotation.w = qw;
+      tf_msg.transform.rotation.x = qx;
+      tf_msg.transform.rotation.y = qy;
+      tf_msg.transform.rotation.z = qz;
+      tf_broadcaster->sendTransform(tf_msg);
+    }
 
     // 20Hz odom 日志会刷屏，调试轮速里程计时再临时打开。
     // RCLCPP_INFO(rclcpp::get_logger("odom"),
@@ -784,10 +813,15 @@ int main(int argc, char *argv[])
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("serial_can_bridge_node");
 
+  right_wheel_gain = node->declare_parameter<float>("right_wheel_gain", 1.00f);
+  right_deadzone_rev = node->declare_parameter<float>("right_deadzone_rev", 6.0f);
+  deadzone_gate_duty = node->declare_parameter<float>("deadzone_gate_duty", 50.0f);
+  turn_scale = node->declare_parameter<float>("turn_scale", 1.0f);
   control_diagnostics_enabled = node->declare_parameter<bool>(
     "control_diagnostics_enabled", true);
   control_diagnostics_flush_each_row = node->declare_parameter<bool>(
     "control_diagnostics_flush_each_row", true);
+  publish_tf = node->declare_parameter<bool>("publish_tf", true);
   const std::string control_diagnostics_path = node->declare_parameter<std::string>(
     "control_diagnostics_path", "");
   if (!Open_Control_Diagnostics(control_diagnostics_path)) {

@@ -113,8 +113,9 @@ public:
     regulated_min_speed_  = declare_parameter("regulated_min_speed", 0.08);
 
     obs_enabled_  = declare_parameter("obstacle_enabled", true);
-    obs_stop_z_   = declare_parameter("obstacle_stop_dist", 0.2);   // 高度 z 上限 (m)
-    obs_half_y_   = declare_parameter("obstacle_half_width", 0.1);   // 横向 ±y (m)
+    obs_stop_z_   = declare_parameter("obstacle_stop_dist", 0.2);   // 前方 z 上限 (m)
+    obs_min_range_ = declare_parameter("obstacle_min_range", 0.10); // 前方 z 下限 (m) = 屏蔽车头贴脸的错误点云/自反射
+    obs_half_y_   = declare_parameter("obstacle_half_width", 0.30);   // 横向 ±y (m)
     obs_h_min_    = declare_parameter("obstacle_height_min", 0.0);   // 前方 x 下限 (m)
     obs_h_max_    = declare_parameter("obstacle_height_max", 1.0);   // 前方 x 上限 (m) = 识别距离
     obs_min_pts_  = declare_parameter("obstacle_min_points", 5);
@@ -290,7 +291,7 @@ private:
       if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
       if (x < obs_h_min_ || x > obs_h_max_) continue;
       if (y < -obs_half_y_ || y > obs_half_y_) continue;
-      if (z <= 0.0f || z > obs_stop_z_) continue;
+      if (z <= obs_min_range_ || z > obs_stop_z_) continue;
       obs_x.push_back(x); obs_y.push_back(y); obs_z.push_back(z);
       ++count;
       if (z < min_z) min_z = z;
@@ -723,7 +724,7 @@ private:
   double max_vx_, max_wz_, accel_vx_, accel_wz_;
   double goal_tol_xy_, goal_tol_a_;
   bool obs_enabled_;
-  double obs_stop_z_, obs_half_y_, obs_h_min_, obs_h_max_, obs_clear_s_;
+  double obs_stop_z_, obs_min_range_, obs_half_y_, obs_h_min_, obs_h_max_, obs_clear_s_;
   int obs_min_pts_;
   double ctrl_hz_;
   bool auto_start_;
