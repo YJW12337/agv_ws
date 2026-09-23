@@ -128,8 +128,9 @@ public:
     const auto qos = rclcpp::SensorDataQoS();
     obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(obstacle_topic_, qos);
     clearing_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(clearing_topic_, qos);
+    // 输入大点云走 RELIABLE 避免 UDP 分片丢帧；输出小障碍/清障云保持 SensorDataQoS 兼容 Nav2 订阅。
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-      input_topic_, qos,
+      input_topic_, rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
       std::bind(&LocalObstacleCloudFilterNode::cloud_callback, this, std::placeholders::_1));
 
     RCLCPP_INFO(

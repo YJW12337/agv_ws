@@ -20,7 +20,7 @@ import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
-from nav_msgs.msg import Odometry
+from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Imu
 
 _AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
@@ -89,6 +89,10 @@ class ImuRepublishNode(Node):
         self.acc_scale = float(self.declare_parameter("acc_scale", 9.80665).value)
         self.gyro_scale = float(self.declare_parameter("gyro_scale", 1.0).value)
 
+        # yaw 陀螺零偏（rad/s）：静置采样 /imu/data 的 angular_velocity.z 均值，直接填这里。
+        # 在重映射后、运动门控前减去，消除零偏造成的 yaw 漂移（左转/右转不对称的根源）。
+        self.gyro_bias_z = float(self.declare_parameter("gyro_bias_z", 0.0).value)
+
         # rslidar 不发 orientation，但 robot_localization 的加速度测量雅可比是恒等
         # （ekf.cpp 的 state_to_measurement_subset 直接赋 1），ax/ay/az 不会反向修正
         # roll/pitch，只靠陀螺积分会让姿态随零偏漂移、把去重力带偏、位置积分飞掉。
@@ -101,16 +105,16 @@ class ImuRepublishNode(Node):
         self.orientation_cov = float(self.declare_parameter("orientation_cov", 0.001).value)
         self.yaw_cov = float(self.declare_parameter("yaw_cov", 1.0e6).value)
 
-        # 运动门控：陀螺 z 轴零偏会让 yaw 在静止/直行时持续积分漂移（无绝对航向参考），
-        # 而轮速 odom 此时 vyaw≈0 更可信。订阅轮速 odom，只有 |angular.z| 超过阈值（确实在
-        # 转弯）才放行陀螺 yaw 角速度，否则清零，让 EKF 用轮速的 vyaw≈0 锚定静止航向。
+        # 运动门控：陀螺 z 轴零偏会让 yaw 在直行/无转向指令时持续积分漂移（无绝对航向参考），
+        # 而轮速 odom 此时 vyaw≈0 更可信。订阅 cmd_vel，只有 |angular.z| 超过阈值（有转向指令）
+        # 才放行陀螺 yaw 角速度，否则清零，让 EKF 用轮速的 vyaw≈0 锚定直行航向。
         # roll/pitch 仍由重力 orientation 锚定（不漂），且这里只清零 yaw 角速度，保留
         # vroll/vpitch 供坡道过渡平滑。
         self.enable_motion_gate = bool(self.declare_parameter("enable_motion_gate", True).value)
         self.motion_angular_threshold = float(
             self.declare_parameter("motion_angular_threshold", 0.03).value
         )
-        self.odom_topic = str(self.declare_parameter("odom_topic", "/odom").value)
+        self.cmd_vel_topic = str(self.declare_parameter("cmd_vel_topic", "/cmd_vel").value)
 
         if sorted(self.axis_map) != ["x", "y", "z"]:
             raise ValueError(
@@ -135,18 +139,18 @@ class ImuRepublishNode(Node):
         self.sub = self.create_subscription(Imu, self.input_topic, self._on_imu, sub_qos)
         self.pub = self.create_publisher(Imu, self.output_topic, pub_qos)
 
-        # 轮速 odom 仅用于运动门控（判断是否在转弯）。odom 未到达时按「静止」处理
-        # （清零 yaw 角速度），这是安全的兜底：此时 EKF 本来也拿不到轮速 vx/vyaw。
-        self._latest_odom_angz = 0.0
+        # cmd_vel 仅用于运动门控（判断是否有转向指令）。cmd_vel 未到达时按「直行」处理
+        # （清零 yaw 角速度），这是安全的兜底：此时本来也没有转向指令。
+        self._latest_cmd_angz = 0.0
         if self.enable_motion_gate:
-            odom_qos = QoSProfile(
+            cmd_qos = QoSProfile(
                 reliability=ReliabilityPolicy.RELIABLE,
                 durability=DurabilityPolicy.VOLATILE,
                 history=HistoryPolicy.KEEP_LAST,
                 depth=10,
             )
-            self.odom_sub = self.create_subscription(
-                Odometry, self.odom_topic, self._on_odom, odom_qos
+            self.cmd_vel_sub = self.create_subscription(
+                Twist, self.cmd_vel_topic, self._on_cmd_vel, cmd_qos
             )
 
         self.get_logger().info(
@@ -154,7 +158,7 @@ class ImuRepublishNode(Node):
         )
         if self.enable_motion_gate:
             self.get_logger().info(
-                f"运动门控开：|{self.odom_topic} angular.z| < {self.motion_angular_threshold} rad/s 时清零陀螺 yaw"
+                f"运动门控开：|{self.cmd_vel_topic} angular.z| < {self.motion_angular_threshold} rad/s 时清零陀螺 yaw"
             )
 
     def _log_axis_config(self) -> None:
@@ -178,9 +182,9 @@ class ImuRepublishNode(Node):
             cov[i * 3 + i] = diag
         return cov
 
-    def _on_odom(self, msg: Odometry) -> None:
-        # 只记录轮速 yaw 角速度，供 _on_imu 判断是否在转弯。
-        self._latest_odom_angz = msg.twist.twist.angular.z
+    def _on_cmd_vel(self, msg: Twist) -> None:
+        # 只记录转向角速度指令，供 _on_imu 判断是否有转向。
+        self._latest_cmd_angz = msg.angular.z
 
     def _on_imu(self, msg: Imu) -> None:
         out = Imu()
@@ -192,8 +196,11 @@ class ImuRepublishNode(Node):
         gyro_out = [self.gyro_scale * v for v in self._remap(gyro_in)]
         acc_out = [self.acc_scale * v for v in self._remap(acc_in)]
 
-        # 运动门控：静止/直行（|odom angular.z| 低于阈值）时清零 yaw 角速度，抑制陀螺零偏漂 yaw。
-        if self.enable_motion_gate and abs(self._latest_odom_angz) < self.motion_angular_threshold:
+        # 先减 yaw 陀螺零偏，再运动门控：保证静止时即使门控关掉也输出 ≈ 0。
+        gyro_out[2] -= self.gyro_bias_z
+
+        # 运动门控：直行/无转向指令（|cmd_vel angular.z| 低于阈值）时清零 yaw 角速度，抑制陀螺零偏漂 yaw。
+        if self.enable_motion_gate and abs(self._latest_cmd_angz) < self.motion_angular_threshold:
             gyro_out[2] = 0.0
 
         out.angular_velocity.x = gyro_out[0]

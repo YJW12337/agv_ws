@@ -91,9 +91,19 @@ ament_target_dependencies(teaser_feature_relocalization_node
   geometry_msgs
   nav_msgs
   std_msgs
+  visualization_msgs
   tf2
   tf2_ros
   pcl_conversions
+)
+
+add_executable(keyframe_marker_node src/keyframe_marker_node.cpp)
+target_link_libraries(keyframe_marker_node
+  Eigen3::Eigen
+)
+ament_target_dependencies(keyframe_marker_node
+  rclcpp
+  visualization_msgs
 )
 
 add_executable(fastlio_odom_to_base_node src/fastlio_odom_to_base_node.cpp)
@@ -170,6 +180,7 @@ ament_target_dependencies(path_follower_node
   nav_msgs
   geometry_msgs
   sensor_msgs
+  std_msgs
   std_srvs
   tf2
   tf2_ros
@@ -193,6 +204,7 @@ install(TARGETS
   pcd_relocalization_node
   initial_submap_localization_node
   teaser_feature_relocalization_node
+  keyframe_marker_node
   fastlio_odom_to_base_node
   local_obstacle_cloud_filter_node
   bevplace_registration_verifier_node

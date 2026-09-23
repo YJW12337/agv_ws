@@ -24,7 +24,8 @@ sudo ip link set can0 up
 
 # ----- 底盘驱动 (轮速 odom + 电机控制) -----
 # 启动后发布 /odom + odom→base_footprint TF, 订阅 /cmd_vel 驱动电机
-ros2 run turn_on_robot turn_on_robot
+ros2 run turn_on_robot turn_on_robot --ros-args -p publish_tf:=false
+
 
 # ----- 键盘遥控 (备用, 手动绕边界/回充电桩) -----
 ros2 run keyboard_control keyboard_control
@@ -666,16 +667,27 @@ ros2 launch cover bringup_all_launch.py \
 #   bringup_all_launch.py                        ← odom+传感器+Nav2 一键启动
 
 SESSION=mapping_sessions/2026-07-18_14-39-09
-ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py \
-  start_nav2:=true \
-  start_nav2_navigation:=false \
+bevplace持续定位
+ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py  \
   session_dir:=mapping_sessions/2026-08-27_10-33-50
 
+becplace+teaser定位
 ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py \
-  start_nav2:=true \
-  start_nav2_navigation:=false \
   session_dir:=mapping_sessions/2026-08-27_10-33-50 \
   start_local_tracking:=true
+  
+bevplace初始定位
+ros2 launch fastlio_nav2_localization nav2_bevplace_initial_only_launch.py  use_imu_fusion:=true \
+  session_dir:=mapping_sessions/2026-08-27_10-33-50
+
+FASTLIO
+ros2 launch fastlio_nav2_localization nav2_teaser_bringup_launch.py \
+  session_dir:=/home/yu/cleaner/mapping_sessions/2026-08-27_10-33-50
+
+
+ros2 launch fastlio_nav2_localization nav2_bevplace_bringup_launch.py use_imu_fusion:=true
+
+
 
 #录制路径和停靠点
 ros2 launch fastlio_nav2_localization teach_record_launch.py
@@ -697,4 +709,37 @@ ros2 launch fastlio_nav2_localization waypoint_docking_launch.py \
   max_speed:=0.5 
 ros2 service call /waypoint_docking/start std_srvs/srv/Trigger
 
+python3 src/fastlio_nav2_localization/scripts/yaw_turn_calibration.py
+
+yu@yu-desktop:~/cleaner$ ros2 topic echo /fastlio_nav2/bevplace/status --full-length
+data: BEVPlace++匹配失败：第 4 次候选未通过 small_gicp，等待 odom 运动或静止重试周期后使用最新点云重试。详情=[BEVPlace++匹配失败：small_gicp 验证未通过；bevplace_verifier reject no_verified_candidate rank=1 id=1000 reason=fitness fitness=1.171 overlap=0.356,rank=2 id=999 reason=fitness,overlap fitness=1.122 overlap=0.337,rank=3 id=1001 reason=fitness fitness=1.133 overlap=0.356]
+---
+data: waiting_local_submap recent_frames=1
+---
+data: auto_retry stationary_timeout=27.4s use_latest_cloud_without_motion
+---
+data: auto_retry attempt=5 use_latest_cloud stamp=1789719408525479799 frames=40
+---
+data: reject_ransac id=1092 desc=0.2431 inliers=16 ratio=0.08
+---
+data: reject_ransac id=1032 desc=0.2447 inliers=35 ratio=0.19
+---
+data: reject_ransac id=1090 desc=0.2523 inliers=14 ratio=0.07
+---
+data: reject_ransac id=1000 desc=0.2531 inliers=23 ratio=0.12
+---
+data: reject_ransac id=999 desc=0.2545 inliers=29 ratio=0.15
+---
+data: reject_ransac id=997 desc=0.2569 inliers=28 ratio=0.15
+---
+data: reject_ransac id=1001 desc=0.2586 inliers=24 ratio=0.13
+---
+data: reject_ransac id=1091 desc=0.2628 inliers=15 ratio=0.08
+---
+data: reject_ransac id=998 desc=0.2630 inliers=27 ratio=0.14
+---
+data: reject_ransac id=1033 desc=0.2636 inliers=32 ratio=0.17
+---
+data: verifier_source_cloud raw_points=632894 sent_points=1408 bytes=16896 voxel=0.40m qos=RELIABLE
+---
 

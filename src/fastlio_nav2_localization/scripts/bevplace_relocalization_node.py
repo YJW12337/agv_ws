@@ -337,6 +337,9 @@ class BevplaceRelocalizationNode(Node):
                 ("ground_z_max_m", 0.10),
                 ("top_k_candidates", 10),
                 ("max_descriptor_distance", 1.0),
+                ("enable_odom_local_search", True),
+                ("local_search_radius_m", 15.0),
+                ("local_search_fallback_to_global", True),
                 ("fast_threshold", 20),
                 ("max_local_feature_matches", 512),
                 ("min_ransac_inliers", 12),
@@ -397,6 +400,11 @@ class BevplaceRelocalizationNode(Node):
         self.ground_z_max_m = float(self.get_parameter("ground_z_max_m").value)
         self.top_k_candidates = int(self.get_parameter("top_k_candidates").value)
         self.max_descriptor_distance = float(self.get_parameter("max_descriptor_distance").value)
+        self.enable_odom_local_search = bool(self.get_parameter("enable_odom_local_search").value)
+        self.local_search_radius_m = float(self.get_parameter("local_search_radius_m").value)
+        self.local_search_fallback_to_global = bool(
+            self.get_parameter("local_search_fallback_to_global").value
+        )
         self.fast_threshold = int(self.get_parameter("fast_threshold").value)
         self.max_local_feature_matches = int(self.get_parameter("max_local_feature_matches").value)
         self.min_ransac_inliers = int(self.get_parameter("min_ransac_inliers").value)
@@ -437,6 +445,7 @@ class BevplaceRelocalizationNode(Node):
         self.model = None
         self.torch = None
         self.localization_finished = False
+        self.has_localized_once = False
         self.cloud_sub_active = True
         self.awaiting_verifier = False
         self.last_attempt_odom_t_lidar: Optional[np.ndarray] = None
@@ -506,6 +515,7 @@ class BevplaceRelocalizationNode(Node):
                     f"详情=[{text}]"
                 )
                 return
+            self.has_localized_once = True
             self.localization_finished = True
             if "manual_initialpose" in text:
                 self.publish_status(
@@ -547,6 +557,7 @@ class BevplaceRelocalizationNode(Node):
         if not accepted:
             return
         self.awaiting_verifier = False
+        self.has_localized_once = True
         self.localization_finished = True
         if "external_initial_pose_accepted" in text:
             source = "BEVPlace++定位种子"
@@ -789,11 +800,109 @@ class BevplaceRelocalizationNode(Node):
             _, entry.local_feat = self.infer_features(entry.image)
         return entry.local_feat
 
-    def top_k(self, descriptor: np.ndarray) -> List[Tuple[DatabaseEntry, float]]:
+    def top_k(
+        self,
+        descriptor: np.ndarray,
+        allowed_indices: Optional[np.ndarray] = None,
+    ) -> List[Tuple[DatabaseEntry, float]]:
         db_desc = np.stack([entry.descriptor for entry in self.database], axis=0)
         distances = np.sum((db_desc - descriptor.reshape(1, -1)) ** 2, axis=1)
+        if allowed_indices is not None:
+            allowed = np.asarray(allowed_indices, dtype=np.int64)
+            if allowed.size == 0:
+                return []
+            subset = distances[allowed]
+            order = np.argsort(subset)[: self.top_k_candidates]
+            return [(self.database[int(allowed[i])], float(subset[i])) for i in order]
         order = np.argsort(distances)[: self.top_k_candidates]
         return [(self.database[int(index)], float(distances[index])) for index in order]
+
+    def nearby_keyframe_indices(self, center_map: np.ndarray, radius_m: float) -> np.ndarray:
+        """返回与给定 map->lidar 位姿平移量距离 <= radius_m 的关键帧在数据库中的下标。"""
+        positions = np.array([entry.map_t_lidar[:2, 3] for entry in self.database], dtype=np.float64)
+        distances = np.linalg.norm(positions - center_map[:2, 3], axis=1)
+        return np.where(distances <= radius_m)[0]
+
+    def estimate_current_map_position(self, odom_t_lidar: np.ndarray) -> Optional[np.ndarray]:
+        """用最新 map->odom TF 结合当前 odom->lidar 位姿估计当前 map 下位姿（平面近似）。"""
+        try:
+            tf_msg = self.tf_buffer.lookup_transform(
+                self.map_frame,
+                self.odom_frame,
+                Time(),
+                timeout=Duration(nanoseconds=50_000_000),
+            )
+        except TransformException:
+            return None
+        map_t_odom = transform_from_tf(tf_msg)
+        return map_t_odom @ odom_t_lidar
+
+    def select_retrieval(
+        self, descriptor: np.ndarray, odom_t_lidar: np.ndarray
+    ) -> Tuple[str, List[Tuple[DatabaseEntry, float]]]:
+        """选择检索范围：定位成功后的重定位用里程计实时位姿限定附近关键帧，否则全局检索。"""
+        if self.enable_odom_local_search and self.has_localized_once:
+            map_t_lidar = self.estimate_current_map_position(odom_t_lidar)
+            if map_t_lidar is not None:
+                nearby = self.nearby_keyframe_indices(map_t_lidar, self.local_search_radius_m)
+                if nearby.size > 0:
+                    self.publish_status(
+                        f"odom_local_search nearby={nearby.size} radius={self.local_search_radius_m:.1f}m"
+                    )
+                    return "local", self.top_k(descriptor, allowed_indices=nearby)
+                self.publish_status(
+                    f"odom_local_search empty nearby=0 radius={self.local_search_radius_m:.1f}m "
+                    f"fallback_to_global={self.local_search_fallback_to_global}"
+                )
+                if not self.local_search_fallback_to_global:
+                    return "local", []
+            else:
+                self.publish_status("odom_local_search map->odom 不可用，改用全局检索。")
+        return "global", self.top_k(descriptor)
+
+    def score_retrieval(
+        self,
+        query_image: np.ndarray,
+        query_local_feat: np.ndarray,
+        odom_t_lidar: np.ndarray,
+        retrieval: Sequence[Tuple[DatabaseEntry, float]],
+    ) -> Tuple[List[CandidateResult], int]:
+        candidates: List[CandidateResult] = []
+        fallback_count = 0
+        for entry, distance in retrieval:
+            if distance > self.max_descriptor_distance:
+                continue
+            db_t_query, inliers, ratio = self.estimate_bev_ransac(query_image, query_local_feat, entry)
+            if db_t_query is None:
+                self.publish_status(
+                    f"reject_ransac id={entry.keyframe_id} desc={distance:.4f} inliers={inliers} ratio={ratio:.2f}"
+                )
+                if not self.enable_descriptor_gicp_fallback or fallback_count >= self.descriptor_gicp_fallback_top_k:
+                    continue
+                # 全局描述子只确定地点。先把数据库关键帧位姿作为位置初值，
+                # 航向不确定性由 verifier 的多 yaw small_gicp 搜索处理。
+                db_t_query = np.eye(4, dtype=np.float64)
+                fallback_count += 1
+                initial_source = "descriptor_keyframe"
+            else:
+                initial_source = "rein_ransac"
+            map_t_lidar = entry.map_t_lidar @ db_t_query
+            map_t_odom = map_t_lidar @ np.linalg.inv(odom_t_lidar)
+            # 导航发布只保留平面 3DoF，z/roll/pitch 后续交给 GICP/NDT 验证再决定。
+            planar_map_t_odom = planar_transform(float(map_t_odom[0, 3]), float(map_t_odom[1, 3]), yaw_from_transform(map_t_odom))
+            candidates.append(
+                CandidateResult(
+                    entry,
+                    distance,
+                    inliers,
+                    ratio,
+                    db_t_query,
+                    map_t_lidar,
+                    planar_map_t_odom,
+                    initial_source,
+                )
+            )
+        return candidates, fallback_count
 
     def sample_local_descriptors(
         self,
@@ -914,44 +1023,18 @@ class BevplaceRelocalizationNode(Node):
             f"frames={len(self.frames)}"
         )
         descriptor, query_local_feat = self.infer_features(query_image)
-        candidates: List[CandidateResult] = []
-        fallback_count = 0
-        for entry, distance in self.top_k(descriptor):
-            if distance > self.max_descriptor_distance:
-                continue
-            db_t_query, inliers, ratio = self.estimate_bev_ransac(query_image, query_local_feat, entry)
-            if db_t_query is None:
-                self.publish_status(
-                    f"reject_ransac id={entry.keyframe_id} desc={distance:.4f} inliers={inliers} ratio={ratio:.2f}"
-                )
-                if not self.enable_descriptor_gicp_fallback or fallback_count >= self.descriptor_gicp_fallback_top_k:
-                    continue
-                # 全局描述子只确定地点。先把数据库关键帧位姿作为位置初值，
-                # 航向不确定性由 verifier 的多 yaw small_gicp 搜索处理。
-                db_t_query = np.eye(4, dtype=np.float64)
-                fallback_count += 1
-                initial_source = "descriptor_keyframe"
-            else:
-                initial_source = "rein_ransac"
-            map_t_lidar = entry.map_t_lidar @ db_t_query
-            map_t_odom = map_t_lidar @ np.linalg.inv(odom_t_lidar)
-            # 导航发布只保留平面 3DoF，z/roll/pitch 后续交给 GICP/NDT 验证再决定。
-            planar_map_t_odom = planar_transform(float(map_t_odom[0, 3]), float(map_t_odom[1, 3]), yaw_from_transform(map_t_odom))
-            candidates.append(
-                CandidateResult(
-                    entry,
-                    distance,
-                    inliers,
-                    ratio,
-                    db_t_query,
-                    map_t_lidar,
-                    planar_map_t_odom,
-                    initial_source,
-                )
+        search_mode, retrieval = self.select_retrieval(descriptor, odom_t_lidar)
+        candidates, fallback_count = self.score_retrieval(
+            query_image, query_local_feat, odom_t_lidar, retrieval
+        )
+        if not candidates and search_mode == "local" and self.local_search_fallback_to_global:
+            self.publish_status("odom_local_search 附近关键帧无通过候选，回退全局搜索重试。")
+            candidates, fallback_count = self.score_retrieval(
+                query_image, query_local_feat, odom_t_lidar, self.top_k(descriptor)
             )
         if not candidates:
             self.publish_status(
-                f"BEVPlace++匹配失败：第 {self.attempt_count} 次没有满足距离门限的全局描述子候选，"
+                f"BEVPlace++匹配失败：第 {self.attempt_count} 次没有满足距离门限的描述子候选，"
                 "等待 odom 运动或静止重试周期后使用最新点云重试。"
             )
             return
@@ -1039,6 +1122,14 @@ def main() -> None:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
+    except Exception:
+        import traceback
+        from datetime import datetime
+        crash_log = Path("/tmp/bevplace_relocalization_crash.log")
+        with crash_log.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n")
+            traceback.print_exc(file=handle)
+        raise
     finally:
         if rclpy.ok():
             rclpy.shutdown()

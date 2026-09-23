@@ -17,6 +17,7 @@
 #include <thread>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <cmath>
 #include <net/if.h>
 #include <linux/can.h>
@@ -37,8 +38,13 @@ bool g_can_rx_enable = true;
 #define FRAME_TAIL         0x7D
 #define SEND_DATA_CHECK    1
 #define READ_DATA_CHECK    0
-#define Wheel_distance     0.438f
-#define Wheel_Diameter     0.21f
+#define Wheel_distance     0.4800f
+#define Wheel_Diameter     0.2233f
+// 右轮里程计测速补偿：走直线时轮速 odom 会累积假 yaw（左右轮反馈速度不一致）。
+// 9.3m 直线累计 -8.4°（假右转）说明右轮反馈被多测了约 0.8%，右轮速度乘 <1 的系数即可消除。
+// 标定：跑直线看 yaw_turn_calibration.py 的「轮速_yaw」，调到 ≈0。
+//   轮速_yaw 为负（假右转）→ 调小（<1）；为正（假左转）→ 调大（>1）。
+#define Right_Odom_Scale   0.992f
 #define Motor_Gear_Ratio   20
 #define Motor_Pole_Pair    5
 #define PI                 3.1415926535f
@@ -95,6 +101,13 @@ float right_wheel_gain = 1.5f;
 // 只在倒车方向施加，且随速度线性衰减到 gate 处归零，避免常速倒车被过度修正。
 float right_deadzone_rev = 6.0f;   // 倒车死区偏移（占空比单位，满量程 ±1000）
 float deadzone_gate_duty = 50.0f;  // 偏移生效的速度上限（占空比），超过则偏移为 0
+
+// 轮速 yaw 角速度死区（deg/s）：直行时左右轮反馈速度差会产生假 yaw（约 ±几 °/s），
+// 低于该阈值的转向按噪声清零，避免 yaw 只看轮速时静止/直行航向抖动。
+// 默认 10°/s 抑制直行假 yaw；自动跟踪路径时由 /path_tracking/active 话题临时关成 0，
+// 手动控制保持默认。原子量：ROS 回调线程写、CAN 接收线程读。
+std::atomic<float> yaw_deadzone_deg{10.0f};
+float yaw_deadzone_default_deg = 10.0f;
 
 // CAN 接收线程与 ROS 回调线程之间通过原子量传递最新电机反馈。
 std::atomic<int32_t> latest_left_erpm{0};
@@ -658,9 +671,15 @@ void publish_odom_from_can()
     const int32_t left_erpm_feedback = latest_left_erpm.load(std::memory_order_relaxed);
     const int32_t right_erpm_feedback = latest_right_erpm.load(std::memory_order_relaxed);
     car.Motor1_Linear_Speed = Erpm_To_Linear_Speed(left_erpm_feedback);
-    car.Motor2_Linear_Speed = Erpm_To_Linear_Speed(right_erpm_feedback);
+    car.Motor2_Linear_Speed = Erpm_To_Linear_Speed(right_erpm_feedback) * Right_Odom_Scale;
     car.linear_x = (car.Motor1_Linear_Speed + car.Motor2_Linear_Speed) / 2.0f;
     car.angular_z = (car.Motor1_Linear_Speed - car.Motor2_Linear_Speed) / Wheel_distance;
+    // yaw 死区：|angular_z| 低于阈值按直行处理，清零左右轮不平衡导致的假 yaw。
+    const float yaw_deadzone_rad =
+      yaw_deadzone_deg.load(std::memory_order_relaxed) * PI / 180.0f;
+    if (fabs(car.angular_z) < yaw_deadzone_rad) {
+      car.angular_z = 0.0f;
+    }
 
     // 获取时间
     auto current_time = rclcpp::Clock().now();
@@ -802,21 +821,19 @@ void can_receive_func()
         }
         //publish_odom_from_can();
     }
-
-    
-    
-    
 }
 // ======================== MAIN 函数入口（最终版：串口接收 + CAN发送）=========================
 int main(int argc, char *argv[])
 {
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("serial_can_bridge_node");
-
-  right_wheel_gain = node->declare_parameter<float>("right_wheel_gain", 1.00f);
+  right_wheel_gain = node->declare_parameter<float>("right_wheel_gain", 0.985f);
   right_deadzone_rev = node->declare_parameter<float>("right_deadzone_rev", 6.0f);
   deadzone_gate_duty = node->declare_parameter<float>("deadzone_gate_duty", 50.0f);
   turn_scale = node->declare_parameter<float>("turn_scale", 1.0f);
+  yaw_deadzone_deg.store(node->declare_parameter<float>("yaw_deadzone_deg", 10.0f),
+                         std::memory_order_relaxed);
+  yaw_deadzone_default_deg = yaw_deadzone_deg.load(std::memory_order_relaxed);
   control_diagnostics_enabled = node->declare_parameter<bool>(
     "control_diagnostics_enabled", true);
   control_diagnostics_flush_each_row = node->declare_parameter<bool>(
@@ -861,6 +878,19 @@ int main(int argc, char *argv[])
   // ======================== 4. 订阅 cmd_vel，通过 CAN 发送 =========================
   auto sub = node->create_subscription<geometry_msgs::msg::Twist>(
     "cmd_vel", 10, std::bind(Cmd_Vel_Callback_duty, std::placeholders::_1));
+
+  // 自动跟踪路径时由 path_follower 发布 /path_tracking/active 临时关闭 yaw 死区，
+  // 手动控制（无该话题消息）保持默认死区，抑制直行假 yaw。
+  auto tracking_active_sub = node->create_subscription<std_msgs::msg::Bool>(
+    "/path_tracking/active",
+    rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable(),
+    [node](const std_msgs::msg::Bool::SharedPtr msg) {
+      yaw_deadzone_deg.store(msg->data ? 0.0f : yaw_deadzone_default_deg,
+                             std::memory_order_relaxed);
+      RCLCPP_INFO(node->get_logger(), "yaw 死区 %s (%.1f°/s)",
+                  msg->data ? "关闭(自动跟踪)" : "开启(手动)",
+                  yaw_deadzone_deg.load(std::memory_order_relaxed));
+    });
 
   // ======================== 5. 创建定时器，定时发送心跳 =========================
   auto heartbit_timer = node->create_wall_timer(

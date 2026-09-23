@@ -5,9 +5,8 @@ from datetime import datetime
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, RegisterEventHandler
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
 from launch.conditions import IfCondition
-from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
@@ -28,6 +27,7 @@ def generate_launch_description():
     lattice_filepath = LaunchConfiguration("lattice_filepath")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
     bevplace_python = LaunchConfiguration("bevplace_python")
+    bevplace_start_delay_sec = LaunchConfiguration("bevplace_start_delay_sec")
     checkpoint = LaunchConfiguration("checkpoint")
     start_fastlio = LaunchConfiguration("start_fastlio")
     start_nav2 = LaunchConfiguration("start_nav2")
@@ -49,36 +49,8 @@ def generate_launch_description():
     rviz_config = LaunchConfiguration("rviz_config")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
 
-    # 条件: 启动完整 Nav2 (map_server + navigation) 且启用 RViz → 等 lifecycle → 开 RViz
-    nav2_full_and_rviz_expr = PythonExpression([
-        "'", start_nav2, "' == 'true' and '", start_nav2_navigation, "' == 'true' and '", bevplace_rviz, "' == 'true'",
-    ])
-    # 条件: 精简模式 (无 Nav2 navigation) 或最少模式 (无 Nav2) 且启用 RViz → 直接开 RViz
-    rviz_without_nav2_lifecycle_expr = PythonExpression([
-        "'", bevplace_rviz, "' == 'true' and not ('", start_nav2, "' == 'true' and '", start_nav2_navigation, "' == 'true')",
-    ])
-
-    nav2_lifecycle_gate = Node(
-        package="fastlio_nav2_localization",
-        executable="wait_for_nav2_lifecycle_ready_node.py",
-        name="wait_for_nav2_lifecycle_ready",
-        output="screen",
-        condition=IfCondition(nav2_full_and_rviz_expr),
-    )
-    bevplace_rviz_action = Node(
-        package="rviz2",
-        executable="rviz2",
-        name="fastlio_nav2_bevplace_nav2_rviz",
-        arguments=["-d", rviz_config],
-        output="screen",
-        additional_env={
-            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-            "LIBGL_ALWAYS_SOFTWARE": "0",
-            "OGRE_RTT_MODE": "FBO",
-        },
-        condition=IfCondition(nav2_full_and_rviz_expr),
-    )
-    # Nav2 navigation 未全开时，RViz 直接启动，无需等 lifecycle
+    # RViz 直接启动，不等 Nav2 lifecycle / BEVPlace 初始定位：避免 BEVPlace 找不到初始
+    # 位置时 RViz 迟迟不出现、看不到现场点云/地图状态。发送 Goal 仍应等 Nav2 active 之后。
     bevplace_rviz_direct = Node(
         package="rviz2",
         executable="rviz2",
@@ -90,13 +62,8 @@ def generate_launch_description():
             "LIBGL_ALWAYS_SOFTWARE": "0",
             "OGRE_RTT_MODE": "FBO",
         },
-        condition=IfCondition(rviz_without_nav2_lifecycle_expr),
+        condition=IfCondition(bevplace_rviz),
     )
-
-    def start_rviz_after_nav2(event, _context):
-        if event.returncode == 0:
-            return [LogInfo(msg="Nav2 已全部 active，启动 BEVPlace RViz，现可安全发送 Goal。"), bevplace_rviz_action]
-        return [LogInfo(msg="[ERROR] Nav2 未全部进入 active，BEVPlace RViz Goal 未开放。")]
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -142,6 +109,13 @@ def generate_launch_description():
             "bevplace_python",
             default_value=os.path.join(workspace_root, ".venv", "bevplace", "bin", "python"),
             description="包含 CUDA PyTorch、rclpy 的 Python。",
+        ),
+        DeclareLaunchArgument(
+            "bevplace_start_delay_sec",
+            default_value="0.0",
+            description="BEVPlace Python 节点延迟启动秒数。此前设为 90s 是为避开启动期内存尖峰，"
+            "但那次崩溃实为 local-search 形状 bug（已修复），且 90s > nav2_tf_wait_timeout_sec(60s) "
+            "会让 wait_for_tf_ready 先超时退出、Nav2 导航栈起不来。故默认立即启动。",
         ),
         DeclareLaunchArgument(
             "checkpoint",
@@ -248,29 +222,34 @@ def generate_launch_description():
                 "local_obstacle_height_reference_frame": local_obstacle_height_reference_frame,
             }.items(),
         ),
-        Node(
-            package="fastlio_nav2_localization",
-            executable="bevplace_relocalization_node.py",
-            name="bevplace_relocalization_node",
-            prefix=bevplace_python,
-            output="screen",
-            parameters=[
-                config,
-                {
-                    "session_dir": session_dir,
-                    "bev_database_dir": "bevplace_prepared_accum2/A_all",
-                    "bev_variant": "A_all",
-                    "checkpoint": ParameterValue(checkpoint, value_type=str),
-                    "pointcloud_topic": pointcloud_topic,
-                    "publish_map_to_odom": False,
-                    "allow_unverified_publish": False,
-                    "auto_retry_until_localized": True,
-                    # 方案一/方案二都保持 True：
-                    #   方案一 (无 TEASER)：accept 后不设 localization_finished，持续按运动触发重新全局定位来纠偏。
-                    #   方案二 (TEASER)：等待 TEASER 局部跟踪接管后再休眠。
-                    "require_local_tracking_accept": True,
-                    "local_tracking_status_topic": "/fastlio_nav2/bevplace/local_tracking/status",
-                },
+        TimerAction(
+            period=bevplace_start_delay_sec,
+            actions=[
+                Node(
+                    package="fastlio_nav2_localization",
+                    executable="bevplace_relocalization_node.py",
+                    name="bevplace_relocalization_node",
+                    prefix=bevplace_python,
+                    output="screen",
+                    parameters=[
+                        config,
+                        {
+                            "session_dir": session_dir,
+                            "bev_database_dir": "bevplace_prepared_accum2/A_all",
+                            "bev_variant": "A_all",
+                            "checkpoint": ParameterValue(checkpoint, value_type=str),
+                            "pointcloud_topic": pointcloud_topic,
+                            "publish_map_to_odom": False,
+                            "allow_unverified_publish": False,
+                            "auto_retry_until_localized": True,
+                            # 方案一/方案二都保持 True：
+                            #   方案一 (无 TEASER)：accept 后不设 localization_finished，持续按运动触发重新全局定位来纠偏。
+                            #   方案二 (TEASER)：等待 TEASER 局部跟踪接管后再休眠。
+                            "require_local_tracking_accept": True,
+                            "local_tracking_status_topic": "/fastlio_nav2/bevplace/local_tracking/status",
+                        },
+                    ],
+                ),
             ],
         ),
         Node(
@@ -283,17 +262,21 @@ def generate_launch_description():
                 {
                     "session_dir": session_dir,
                     "registration_backend": "small_gicp",
-                    # 方案一 (start_local_tracking=false)：verifier 直接发布 map->odom。
-                    # 方案二 (start_local_tracking=true)：verifier 只发种子给 TEASER，map->odom 由 TEASER 发布。
-                    "publish_map_to_odom": PythonExpression(
-                        ["'", start_local_tracking, "' == 'false'"]),
+                    # 两个方案都由 verifier 直接发布 map->odom 完成「第一次定位」（全局匹配通过即出车）。
+                    # 方案二 (start_local_tracking=true) 额外发种子给 TEASER，TEASER accept 后 verifier
+                    # 通过 local_tracking_status_topic 收到接管信号、停发 map->odom，交棒给 TEASER。
+                    "publish_map_to_odom": True,
                     # 方案一 (无 TEASER)：verifier 直接发布 map->odom，也由它处理 RViz 手动初值
                     #   （/initialpose）。方案二 (TEASER)：手动初值由 TEASER 节点处理，这里关闭避免双重接管。
-                    "enable_manual_initial_pose": PythonExpression(
-                        ["'", start_local_tracking, "' == 'false'"]),
-                    "publish_localization_seed": PythonExpression(
-                        ["'", start_local_tracking, "' == 'true'"]),
+                    "enable_manual_initial_pose": ParameterValue(
+                        PythonExpression(["'", start_local_tracking, "' == 'false'"]),
+                        value_type=bool),
+                    "publish_localization_seed": ParameterValue(
+                        PythonExpression(["'", start_local_tracking, "' == 'true'"]),
+                        value_type=bool),
                     "localization_seed_topic": "/fastlio_nav2/bevplace/local_tracking_seed",
+                    # TEASER 的 status 主题，用于 verifier 判定交棒时机。
+                    "local_tracking_status_topic": "/fastlio_nav2/bevplace/local_tracking/status",
                 },
             ],
         ),
@@ -323,9 +306,27 @@ def generate_launch_description():
                     "local_submap_topic": "/fastlio_nav2/bevplace/local_tracking/local_submap",
                     "target_submap_topic": "/fastlio_nav2/bevplace/local_tracking/target_submap",
                     "aligned_submap_topic": "/fastlio_nav2/bevplace/local_tracking/aligned_submap",
+                    # 关键帧可视化改由独立 keyframe_marker_node 发布，避免同 topic 双发。
+                    "publish_keyframe_markers": False,
                 },
             ],
             condition=IfCondition(start_local_tracking),
+        ),
+        # 独立的关键帧可视化节点：只读 poses_optimized.txt 画小球，不加载 PCD。
+        # 无条件启动，方案一（无 TEASER）和方案二（有 TEASER）都能在 RViz 看到关键帧；
+        # TEASER 自身的 publish_keyframe_markers 已在上面关闭，避免同 topic 重复发布。
+        Node(
+            package="fastlio_nav2_localization",
+            executable="keyframe_marker_node",
+            name="keyframe_marker_node",
+            output="screen",
+            parameters=[{
+                "session_dir": session_dir,
+                "map_frame": "map",
+                # 轴换算（-Z 前/-X 左/Y 上 → X 前/Y 左/Z 上）直接用节点默认值，见 keyframe_marker_node.cpp，
+                # 与 teaser_feature_relocalization.yaml 的 source_*_axis 一致。不在此传参：YAML 会把裸
+                # "y" 解析成布尔 true，导致 source_up_axis 类型冲突、节点启动即崩。
+            }],
         ),
         Node(
             package="fastlio_nav2_localization",
@@ -344,11 +345,4 @@ def generate_launch_description():
             condition=IfCondition(use_imu_fusion),
         ),
         bevplace_rviz_direct,
-        nav2_lifecycle_gate,
-        RegisterEventHandler(
-            OnProcessExit(
-                target_action=nav2_lifecycle_gate,
-                on_exit=start_rviz_after_nav2,
-            )
-        ),
     ])

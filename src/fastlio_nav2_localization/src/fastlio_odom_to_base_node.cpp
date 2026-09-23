@@ -227,10 +227,13 @@ public:
     }
 
     if (republish_body_cloud_) {
+      // 点云是 2MB 级大消息，走 UDP 会分片；BEST_EFFORT 一旦丢片整帧丢弃，转发链会掉到 ~0.5Hz。
+      // 改用 RELIABLE 让分片丢失重传，保证 FAST-LIO -> 本节点 -> 定位节点端到端不丢帧。
+      const auto cloud_qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable();
       cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
-        output_cloud_topic_, rclcpp::SensorDataQoS());
+        output_cloud_topic_, cloud_qos);
       cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        input_cloud_topic_, rclcpp::SensorDataQoS(),
+        input_cloud_topic_, cloud_qos,
         std::bind(&FastlioOdomToBaseNode::cloud_callback, this, std::placeholders::_1));
     }
 

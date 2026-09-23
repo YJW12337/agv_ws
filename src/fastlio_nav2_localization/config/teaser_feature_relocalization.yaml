@@ -16,10 +16,10 @@ teaser_feature_relocalization_node:
     # FAST-LIO2 已经连续输出 odom->lidar/base；这里累计 1 秒形成当前局部云。
     # 缩短累积窗口以减小轮速 odom 漂移对子图扭曲的影响。
     # LOCAL_TRACKING 成功后默认信任 odom 连续性，只按 relocalization_period_sec 用最新 odom prior 再做一次局部校正。
-    min_accumulated_frames: 2
-    max_accumulated_frames: 8
-    local_submap_duration_sec: 1.0
-    local_submap_radius_m: 12.0
+    min_accumulated_frames: 3
+    max_accumulated_frames: 80
+    local_submap_duration_sec: 1.5
+    local_submap_radius_m: 15.0
     local_submap_voxel_leaf_size: 0.17
     # 定位侧入口均衡点云：保留更多近中距离结构，再用 voxel/max_points 控制上限。
     input_cloud_point_filter_num: 1
@@ -43,8 +43,13 @@ teaser_feature_relocalization_node:
     enable_initial_global_search: false
     local_tracking_search_radius_m: 12.0
     local_tracking_max_yaw_diff_deg: 90.0
-    local_tracking_max_candidates: 12
+    local_tracking_max_candidates: 4
     local_tracking_failure_threshold: 8
+    # 局部跟踪 yaw 搜索：odom prior 的 yaw 有轮速累积误差，围绕 prior 做小范围多角度 GICP 取最优，
+    # 避免单次 GICP 卡在 yaw 局部极小。step 5° × steps 2 = ±10°，共 5 个假设。
+    enable_local_tracking_yaw_search: true
+    local_tracking_yaw_search_step_deg: 5.0
+    local_tracking_yaw_search_steps: 2
     # 手动初值是用户明确给出的 prior，比自动跟踪更有耐心；
     # 若 enable_global_recovery_after_local_tracking_lost=false，失败到阈值后也不进自动模式，只等待新的 odom prior。
     manual_local_tracking_failure_threshold: 24
@@ -80,23 +85,28 @@ teaser_feature_relocalization_node:
     # Scan Context 只做召回，不直接决定发布；高度带过滤用于抑制天花板 max-height 主导。
     num_rings: 20
     num_sectors: 90
-    min_radius_m: 1.0
+    min_radius_m: 0.5
     max_radius_m: 9.0
     # Positioning_Module 原版 SC 会把该高度加到点云 z 上；这里保持 0 以延续当前高度带语义。
     scan_context_lidar_height_m: 0.0
     scan_context_search_ratio: 0.1
     enable_descriptor_z_filter: true
-    descriptor_min_z_m: -0.2
-    descriptor_max_z_m: 1.6
-    min_descriptor_nonzero_bins: 80
+    descriptor_min_z_m: -0.5
+    descriptor_max_z_m: 2.5
+    min_descriptor_nonzero_bins: 40
     min_match_valid_sectors: 10
-    max_sc_distance: 0.55
+    max_sc_distance: 0.60
     top_k_candidates: 20
 
     # SC 数据库按历史 keyframe PCD 逐帧构建；候选 target submap 从 cleaned map 按候选 keyframe pose 半径裁剪。
     # 局部跟踪同样用该半径裁 target，默认与 source 局部云半径一致，保证 overlap 认证公平。
     global_map_voxel_leaf_size: 0.25
     target_submap_pose_radius_m: 18.0
+    # 方案A：局部跟踪 target 改用「odom prior 固定范围内（= local_tracking_search_radius_m 内最近的
+    # keyframe）」的原始 keyframe PCD 合并，替代从 cleaned 全局图球形裁剪。原始 keyframe 单帧自洽、
+    # 无动态剔除/全局体素/帧间漂移，与 BEVPlace verifier 用的候选 keyframe PCD 一致，用于排查全局图
+    # 质量导致的 GICP 失败。默认 false 保持原有全局图裁剪行为。
+    use_keyframe_target: true
 
     # 特征粗配准预处理：特征只看中低高度结构，避免地面/天花板/远处稀疏点拖垮匹配。
     enable_feature_range_filter: true
@@ -125,12 +135,12 @@ teaser_feature_relocalization_node:
     registration_voxel_leaf_size: 0.25
     enable_registration_range_filter: true
     registration_min_range_m: 1.0
-    registration_max_range_m: 26.0
+    registration_max_range_m: 24.0
     enable_registration_z_filter: true
-    registration_min_z_m: -0.6
-    registration_max_z_m: 2.0
-    gicp_max_iterations: 100
-    gicp_max_correspondence_distance: 0.80
+    registration_min_z_m: -0.8
+    registration_max_z_m: 2.4
+    gicp_max_iterations: 60
+    gicp_max_correspondence_distance: 2.0
     gicp_transformation_epsilon: 0.00001
     gicp_euclidean_fitness_epsilon: 0.00001
     small_gicp_num_threads: 6
@@ -142,13 +152,13 @@ teaser_feature_relocalization_node:
 
     # 匹配质量门槛。与 BEVPlace small_gicp 验证通过范围对齐（fitness 0.33~0.52）。
     fitness_score_max_range: 2.0
-    max_fitness_score: 0.55
+    max_fitness_score: 0.7
     # GICP 后的基础误差门槛：mean/rmse/p90 都是 source->target 最近邻误差，单位 m。
     max_mean_error_m: 0.45
     max_rmse_m: 0.60
     max_p90_error_m: 0.90
     # LOCAL_TRACKING 用 source->target overlap 过门槛；GLOBAL 用双向 overlap 较小值过门槛。
-    overlap_distance_m: 0.50
+    overlap_distance_m: 0.65
     min_overlap_ratio: 0.35
     min_inlier_ratio: 0.50
     # 候选唯一性：多个候选都通过 GICP 时，top1 分数必须明显好于 top2 才允许发布。
@@ -156,22 +166,28 @@ teaser_feature_relocalization_node:
     min_candidate_score_margin: 5.0
     max_candidate_translation_m: 12.0
     max_z_diff_m: 1.5
+    # 2D 平面度量：fitness/mean/rmse/p90/inlier/overlap 只用 XY 距离，忽略 Z 偏移对门槛的干扰。
+    # 地面车定位本就只看 XY+yaw，输出 map->odom 已平面化，度量也应对齐平面。
+    enable_planar_metric: true
     max_roll_pitch_deg: 12.0
     max_map_odom_roll_pitch_deg: 5.0
     max_yaw_correction_deg: 90.0
-    # 稳态局部跟踪只允许小幅修正；较大误差应拒绝并继续依靠 odom，而不是瞬间挪动导航坐标系。
-    max_map_odom_jump_m: 0.10
-    max_map_odom_jump_yaw_deg: 2.0
+    # 平移跳变保持小幅；yaw 放宽到 90°，让转弯时里程计 yaw 漂移后的正确大角度修正不被误拒。
+    # （转弯漂移十几度，8° 门槛会把 GICP 正确结果当 map_odom_yaw_jump 拒掉，只能靠全局重定位拉回。）
+    max_map_odom_jump_m: 0.5
+    max_map_odom_jump_yaw_deg: 90.0
     # 仅人工/BEVPlace 初值后的第一次 GICP 可使用恢复门槛，普通跟踪失败不会自动放宽。
     recovery_max_map_odom_jump_m: 1.5
-    recovery_max_map_odom_jump_yaw_deg: 20.0
+    recovery_max_map_odom_jump_yaw_deg: 90.0
     # GICP 更新目标值，独立 TF 定时器按速度上限渐进逼近，避免局部路径和角速度跳变。
     enable_map_odom_smoothing: true
     map_odom_max_translation_rate_mps: 0.05
     map_odom_max_yaw_rate_degps: 2.0
     publish_planar_map_to_odom: true
     constrain_registration_to_ground_vehicle: true
-    planar_map_odom_z: 0.0
+    # 地图 Z=0 定在 IMU（FAST-LIO 建图时），而当前 odom 的 IMU 在 Z=+0.29（base_link->imu_link sensor_z）。
+    # 这里用负的 IMU 安装高度让 map->odom 把 IMU 落回地图 Z=0，抵消地面约束引入的垂直偏移（否则 z_diff≈0.29）。
+    planar_map_odom_z: -0.29
     # 可通行区域检查默认关闭。确认 Nav2 栅格图和点云地图严格同坐标后，再打开该检查。
     enable_passable_area_check: false
     passable_map_yaml: raycast_occupancy_grid.yaml

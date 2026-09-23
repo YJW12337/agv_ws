@@ -68,6 +68,8 @@ struct RegistrationAttempt
   Eigen::Affine3f initial_map_t_lidar{Eigen::Affine3f::Identity()};
   Eigen::Affine3f map_t_lidar{Eigen::Affine3f::Identity()};
   Eigen::Affine3f map_t_odom{Eigen::Affine3f::Identity()};
+  // 本次配准所用的 odom→lidar（当前轮速 odom 位姿），用于在 lidar 处量真实位置修正。
+  Eigen::Affine3f odom_t_lidar{Eigen::Affine3f::Identity()};
   Cloud::Ptr target{new Cloud};
   Cloud::Ptr aligned{new Cloud};
 };
@@ -421,6 +423,12 @@ public:
         std::bind(&BevplaceRegistrationVerifierNode::manual_initial_pose_callback, this, std::placeholders::_1));
     }
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, 10);
+    if (!local_tracking_status_topic_.empty()) {
+      local_tracking_status_sub_ = create_subscription<std_msgs::msg::String>(
+        local_tracking_status_topic_, 10,
+        std::bind(&BevplaceRegistrationVerifierNode::local_tracking_status_callback, this,
+          std::placeholders::_1));
+    }
     if (publish_localization_seed_) {
       rclcpp::QoS localization_seed_qos{rclcpp::KeepLast(1)};
       localization_seed_qos.reliable().transient_local();
@@ -528,6 +536,9 @@ private:
     declare_parameter<double>("max_map_odom_roll_pitch_deg", 5.0);
     declare_parameter<double>("max_map_odom_jump_m", 2.5);
     declare_parameter<double>("max_map_odom_jump_yaw_deg", 25.0);
+    // 丢失恢复开关，默认关闭：跳变门始终生效（始终以实时 RViz 位置为参照，超限拒/不超采纳）。
+    declare_parameter<bool>("enable_stale_recovery", false);
+    declare_parameter<double>("stale_recovery_timeout_sec", 60.0);
     declare_parameter<bool>("publish_planar_map_to_odom", true);
     declare_parameter<bool>("constrain_registration_to_ground_vehicle", true);
     declare_parameter<double>("planar_map_odom_z", 0.0);
@@ -535,6 +546,9 @@ private:
     declare_parameter<bool>("publish_localization_seed", false);
     declare_parameter<std::string>(
       "localization_seed_topic", "/fastlio_nav2/bevplace/local_tracking_seed");
+    // TEASER 局部跟踪的 status 主题；非空时 verifier 监听它，收到 TEASER accept 后把
+    // map->odom 的持续发布权交出去（第一次定位由 verifier 直接发，后续由 TEASER 接管）。
+    declare_parameter<std::string>("local_tracking_status_topic", "");
     declare_parameter<double>("map_odom_publish_period_sec", 0.05);
     declare_parameter<bool>("publish_debug_clouds", true);
   }
@@ -604,12 +618,15 @@ private:
     max_map_odom_roll_pitch_deg_ = get_parameter("max_map_odom_roll_pitch_deg").as_double();
     max_map_odom_jump_m_ = get_parameter("max_map_odom_jump_m").as_double();
     max_map_odom_jump_yaw_deg_ = get_parameter("max_map_odom_jump_yaw_deg").as_double();
+    enable_stale_recovery_ = get_parameter("enable_stale_recovery").as_bool();
+    stale_recovery_timeout_sec_ = get_parameter("stale_recovery_timeout_sec").as_double();
     publish_planar_map_to_odom_ = get_parameter("publish_planar_map_to_odom").as_bool();
     constrain_registration_to_ground_vehicle_ = get_parameter("constrain_registration_to_ground_vehicle").as_bool();
     planar_map_odom_z_ = get_parameter("planar_map_odom_z").as_double();
     publish_map_to_odom_ = get_parameter("publish_map_to_odom").as_bool();
     publish_localization_seed_ = get_parameter("publish_localization_seed").as_bool();
     localization_seed_topic_ = get_parameter("localization_seed_topic").as_string();
+    local_tracking_status_topic_ = get_parameter("local_tracking_status_topic").as_string();
     map_odom_publish_period_sec_ = get_parameter("map_odom_publish_period_sec").as_double();
     publish_debug_clouds_ = get_parameter("publish_debug_clouds").as_bool();
 
@@ -792,6 +809,7 @@ private:
     latest_map_t_odom_ = publish_planar_map_to_odom_ ?
       planarize_map_to_odom(raw_map_t_odom) : raw_map_t_odom;
     latest_map_odom_stamp_ = now();
+    last_accept_time_ = now();
     has_localization_ = true;
 
     const auto rpy = rotation_to_rpy(latest_map_t_odom_.rotation());
@@ -917,14 +935,18 @@ private:
       auto attempt = run_registration_with_yaw_search(
         rank + 1, candidate_id, initial, source_prepared, target_prepared, odom_t_lidar);
       attempt.target = target;
-      const auto reasons = evaluate_attempt(attempt);
+      double jump_xy_m = 0.0;
+      double jump_yaw_deg = 0.0;
+      const auto reasons = evaluate_attempt(attempt, jump_xy_m, jump_yaw_deg);
       if (!reasons.empty()) {
         reject_logs.push_back(
           "rank=" + std::to_string(rank + 1) +
           " id=" + std::to_string(candidate_id) +
           " reason=" + join_reasons(reasons) +
           " fitness=" + format_double(attempt.fitness) +
-          " overlap=" + format_double(attempt.overlap));
+          " overlap=" + format_double(attempt.overlap) +
+          " jump_xy_m=" + format_double(jump_xy_m) +
+          " jump_yaw_deg=" + format_double(jump_yaw_deg));
         continue;
       }
       if (attempt_quality(attempt) > attempt_quality(best)) {
@@ -941,6 +963,7 @@ private:
 
     latest_map_t_odom_ = best.map_t_odom;
     latest_map_odom_stamp_ = candidate_stamp;
+    last_accept_time_ = now();
     has_localization_ = true;
 
     // BEVPlace/small_gicp 只给出一次全局种子；后续 map->odom 由 LOCAL_TRACKING 单独维护。
@@ -1106,7 +1129,9 @@ private:
 
       auto attempt = run_registration(rank, hypothesis, source, target, odom_t_lidar);
       attempt.candidate_id = candidate_id;
-      const auto reasons = evaluate_attempt(attempt);
+      double jump_xy_m = 0.0;
+      double jump_yaw_deg = 0.0;
+      const auto reasons = evaluate_attempt(attempt, jump_xy_m, jump_yaw_deg);
       if (reasons.empty()) {
         if (!has_valid || attempt_quality(attempt) > attempt_quality(best_valid)) {
           best_valid = std::move(attempt);
@@ -1166,6 +1191,7 @@ private:
     RegistrationAttempt attempt;
     attempt.rank = rank;
     attempt.initial_map_t_lidar = initial_map_t_lidar;
+    attempt.odom_t_lidar = odom_t_lidar;
     attempt.aligned.reset(new Cloud);
     registration.align(*attempt.aligned, initial_map_t_lidar.matrix());
     attempt.converged = registration.hasConverged();
@@ -1191,7 +1217,10 @@ private:
     return attempt;
   }
 
-  std::vector<std::string> evaluate_attempt(const RegistrationAttempt & attempt) const
+  std::vector<std::string> evaluate_attempt(
+    const RegistrationAttempt & attempt,
+    double & jump_xy_m,
+    double & jump_yaw_deg) const
   {
     std::vector<std::string> reasons;
     if (!attempt.converged) {
@@ -1213,13 +1242,28 @@ private:
       reasons.push_back("map_odom_roll_pitch");
     }
     if (has_localization_) {
-      const Eigen::Affine3f delta = latest_map_t_odom_.inverse() * attempt.map_t_odom;
-      const auto delta_rpy = rotation_to_rpy(delta.rotation());
-      if (delta.translation().head<2>().norm() > max_map_odom_jump_m_) {
-        reasons.push_back("map_odom_jump");
-      }
-      if (std::abs(delta_rpy.yaw_deg) > max_map_odom_jump_yaw_deg_) {
-        reasons.push_back("map_odom_yaw_jump");
+      // 量机器人实际位置/朝向修正：候选把 lidar 放在 map_t_lidar，当前定位+odom 把 lidar
+      // 放在 latest_map_t_odom_ * odom_t_lidar，两者差值才是机器人真实要跳的距离/角度。
+      // 原量法 latest_map_t_odom_⁻¹ * map_t_odom 是在 odom 原点算 map→odom 变换差，
+      // 有 yaw 修正时会被「到原点距离」的杠杆臂放大，报出的跳变远大于机器人真实位移。
+      const Eigen::Affine3f predicted_map_t_lidar = latest_map_t_odom_ * attempt.odom_t_lidar;
+      jump_xy_m =
+        (attempt.map_t_lidar.translation() - predicted_map_t_lidar.translation()).head<2>().norm();
+      jump_yaw_deg = rotation_to_rpy(
+        attempt.map_t_lidar.rotation() * predicted_map_t_lidar.rotation().transpose()).yaw_deg;
+      // 跳变门默认始终生效：参照是「当前 RViz 显示的机器人位置」= 当前发布的 latest_map_t_odom_
+      // × 本次配准时的 odom_t_lidar（轮速实时桥接），候选与参照的差值超限即拒、不超即采纳。
+      // enable_stale_recovery（默认 false）开启后，锚点超过 stale_recovery_timeout_sec 秒没刷新
+      // 才跳过跳变门做丢失恢复；环境有多簇歧义时不要开，否则会在错误簇之间来回跳。
+      const bool stale_recovery = enable_stale_recovery_ &&
+        (now() - last_accept_time_) > rclcpp::Duration::from_seconds(stale_recovery_timeout_sec_);
+      if (!stale_recovery) {
+        if (jump_xy_m > max_map_odom_jump_m_) {
+          reasons.push_back("map_odom_jump");
+        }
+        if (std::abs(jump_yaw_deg) > max_map_odom_jump_yaw_deg_) {
+          reasons.push_back("map_odom_yaw_jump");
+        }
       }
     }
     return reasons;
@@ -1249,12 +1293,43 @@ private:
 
   void publish_latest_map_to_odom()
   {
-    if (!publish_map_to_odom_ || !has_localization_ || !tf_broadcaster_) {
+    if (!publish_map_to_odom_ || local_tracking_took_over_.load(std::memory_order_acquire) ||
+      !has_localization_ || !tf_broadcaster_)
+    {
       return;
     }
     // map->odom 是持续有效的动态 TF，每次重发必须使用当前时间，不能沿用初值或候选的旧时间戳。
     tf_broadcaster_->sendTransform(
       transform_to_msg(latest_map_t_odom_, map_frame_, odom_frame_, now()));
+  }
+
+  // TEASER 局部跟踪接管信号：TEASER 收到种子/手动初值/局部跟踪 accept 后，verifier 停发
+  // map->odom，把持续发布权交给 TEASER。一次性切换，之后不再恢复（丢失重定位属独立议题）。
+  void local_tracking_status_callback(const std_msgs::msg::String::SharedPtr msg)
+  {
+    if (!msg || msg->data.empty()) {
+      return;
+    }
+    const std::string & text = msg->data;
+    const bool accepted =
+      text.find("accepted mode=LOCAL_TRACKING") != std::string::npos ||
+      text.find("accept source=local_tracking mode=LOCAL_TRACKING") != std::string::npos;
+    if (accepted && !local_tracking_took_over_.load(std::memory_order_acquire)) {
+      local_tracking_took_over_.store(true, std::memory_order_release);
+      publish_status("bevplace_verifier handoff map->odom 已交给局部跟踪节点");
+    }
+
+    // 局部跟踪丢失进入 GLOBAL_RECOVERY 时，重置 verifier 自身定位状态。
+    // 否则 latest_map_t_odom_ 停在丢失前的旧值，之后每次「正确」的全局候选都被
+    // map_odom_jump / map_odom_yaw_jump 跳变门当成跳变拒绝，永远发不出新种子，
+    // TEASER 也因收不到种子一直卡在全局候选歧义。
+    const bool lost_local_tracking =
+      text.find("switch_mode mode=GLOBAL_RECOVERY") != std::string::npos;
+    if (lost_local_tracking) {
+      has_localization_ = false;
+      local_tracking_took_over_.store(false, std::memory_order_release);
+      publish_status("bevplace_verifier reset_for_global_recovery local_tracking_lost");
+    }
   }
 
   void publish_localization_seed(
@@ -1367,12 +1442,15 @@ private:
   double max_map_odom_roll_pitch_deg_{5.0};
   double max_map_odom_jump_m_{2.5};
   double max_map_odom_jump_yaw_deg_{25.0};
+  bool enable_stale_recovery_{false};
+  double stale_recovery_timeout_sec_{60.0};
   bool publish_planar_map_to_odom_{true};
   bool constrain_registration_to_ground_vehicle_{true};
   double planar_map_odom_z_{0.0};
   bool publish_map_to_odom_{false};
   bool publish_localization_seed_{false};
   std::string localization_seed_topic_{"/fastlio_nav2/bevplace/local_tracking_seed"};
+  std::string local_tracking_status_topic_;
   double map_odom_publish_period_sec_{0.05};
   bool publish_debug_clouds_{true};
 
@@ -1392,6 +1470,8 @@ private:
   std::atomic<bool> has_localization_{false};
   Eigen::Affine3f latest_map_t_odom_{Eigen::Affine3f::Identity()};
   rclcpp::Time latest_map_odom_stamp_{0, 0, RCL_ROS_TIME};
+  // 最近一次 accept（BEVPlace 或人工初值）的时刻，用于陈旧恢复判定。
+  rclcpp::Time last_accept_time_{0, 0, RCL_ROS_TIME};
 
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
@@ -1400,6 +1480,8 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr candidates_sub_;
   rclcpp::Subscription<std_msgs::msg::Int64MultiArray>::SharedPtr candidate_ids_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr local_tracking_status_sub_;
+  std::atomic<bool> local_tracking_took_over_{false};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr localization_seed_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;

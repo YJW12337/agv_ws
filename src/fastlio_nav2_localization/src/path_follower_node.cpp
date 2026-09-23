@@ -37,6 +37,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
@@ -149,6 +150,10 @@ public:
     // ---- pub / sub ----
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
     obs_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/obstacle_points", 5);
+    // 自动跟踪激活标志：turn_on_robot 据此临时关闭轮速 yaw 死区。
+    tracking_active_pub_ = create_publisher<std_msgs::msg::Bool>(
+        "/path_tracking/active", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+    publish_tracking_active();
     path_sub_    = create_subscription<nav_msgs::msg::Path>(
         "teach_path", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
         std::bind(&PathFollowerNode::path_cb, this, std::placeholders::_1));
@@ -339,6 +344,7 @@ private:
 
   // ======================== 控制循环 ========================
   void control_loop() {
+    publish_tracking_active();
     if (state_ == State::IDLE || state_ == State::PAUSED || state_ == State::FINISHED)
       return;
 
@@ -652,6 +658,18 @@ private:
     last_cmd_ = cmd;
   }
 
+  // 自动跟踪激活 = FOLLOWING 或 OBSTACLE（暂停/结束/空闲都算停止跟踪）。
+  // 只在状态变化时发布一次，供 turn_on_robot 切换 yaw 死区。
+  void publish_tracking_active() {
+    if (!tracking_active_pub_) return;
+    bool active = (state_ == State::FOLLOWING || state_ == State::OBSTACLE);
+    if (active == last_tracking_active_) return;
+    std_msgs::msg::Bool msg;
+    msg.data = active;
+    tracking_active_pub_->publish(msg);
+    last_tracking_active_ = active;
+  }
+
   void publish_turn(double yaw_err) {
     geometry_msgs::msg::Twist cmd;
     double dir = (yaw_err > 0) ? 1.0 : -1.0;
@@ -752,6 +770,10 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr obs_cloud_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr tracking_active_pub_;
+  // 初始为 true 让构造函数里首次调用 publish_tracking_active() 也发布一次 false 基线，
+  // 使 turn_on_robot 在 path_follower 重启后能恢复默认 yaw 死区。
+  bool last_tracking_active_ = true;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_start_, srv_stop_, srv_pause_, srv_resume_;

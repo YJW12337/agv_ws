@@ -1,13 +1,12 @@
-# robot_localization EKF：融合轮速 /odom（2D twist）+ 转轴后的雷达 IMU /imu/data。
+# robot_localization EKF：纯 2D，只融合轮速 /odom（2D twist），不考虑坡道（roll/pitch/z）。
 #
-# 目标：输出含真实 roll/pitch/yaw 的 odom->base_footprint，抑制轮速 yaw 漂移。
+# 目标：输出 x/y/yaw 的 odom->base_footprint。yaw 只看轮速 odom（带 yaw 死区，抑制
+#       左右轮不平衡的假 yaw）；不融合 IMU（不需要坡道姿态）。
 # map->odom 仍由 BEVPlace/TEASER 修正（平面、负责绝对 x/y/yaw 兜底），这里不动。
 #
 # 输入约定：
-#   odom0 = serial_connect 的 /odom，只用 twist 的 vx(前向速度) 和 vyaw(角速度)。
-#   imu0  = imu_republish_node 输出的 /imu/data（已转成 REP-103，重力在 +Z）。
-#           用 orientation 的 roll/pitch（节点从重力估出的四元数）+ 角速度三轴；
-#           不开 ax/ay/az（加速度测量雅可比是恒等，不修正姿态，只靠它会随陀螺零偏漂移）。
+#   odom0 = serial_connect 的 /odom，用 twist 的 vx(前向速度) + vyaw(yaw 角速度，已带
+#           死区)；yaw 只看轮速。
 
 ekf_filter_node:
   ros__parameters:
@@ -15,8 +14,9 @@ ekf_filter_node:
     # "Failed to meet update rate!" 警告）；清洗车是慢速平台，20Hz 与 Nav2 控制环同频足够。
     frequency: 20.0
 
-    # 三维模式：需要 roll/pitch 由重力可观、yaw 由 gyro+轮速融合。
-    two_d_mode: false
+    # 二维模式：只估计 x/y/yaw，roll/pitch/z 不考虑（不需要坡道姿态）。
+    # yaw 只由轮速 vyaw 积分，避开三维四元数 roll/pitch→yaw 的耦合泄漏。
+    two_d_mode: true
 
     map_frame: map
     odom_frame: odom
@@ -29,27 +29,13 @@ ekf_filter_node:
     # ---- 轮速 odom（速度输入）----
     odom0: /odom
     # [x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az]
-    # 只开 vx 和 vyaw：轮速只提供前进速度与绕 z 角速度。
+    # 开 vx + vyaw：轮速提供前进速度（距离/位置）+ yaw 角速度（已带死区，yaw 只看轮速）。
     odom0_config: [false, false, false, false, false, false,
                    true,  false, false, false, false, true,
                    false, false, false]
     odom0_differential: false
     odom0_relative: false
     odom0_queue_size: 10
-
-    # ---- 转轴后的雷达 IMU ----
-    imu0: /imu/data
-    # 开 roll/pitch（orientation，节点由重力估出）+ vroll/vpitch/vyaw（角速度）。
-    # 不开 yaw（orientation 的 yaw 无绝对参考、不可信，yaw 交给 gyro+轮速融合）；
-    # 不开 ax/ay/az（加速度测量雅可比是恒等，不修正 roll/pitch，只靠它会让陀螺零偏
-    # 漂移 + 去重力带偏，位置积分飞掉）。
-    imu0_config: [false, false, false, true,  true,  false,
-                  false, false, false, true,  true,  true,
-                  false, false, false]
-    imu0_differential: false
-    imu0_relative: false
-    imu0_remove_gravitational_acceleration: true
-    imu0_queue_size: 10
 
     # 真实机器人，使用系统时钟。
     use_sim_time: false

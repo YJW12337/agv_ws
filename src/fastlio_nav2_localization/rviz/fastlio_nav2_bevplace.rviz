@@ -27,7 +27,7 @@ Panels:
     Experimental: false
     Name: Time
     SyncMode: 0
-    SyncSource: PointCloud2
+    SyncSource: ""
 Visualization Manager:
   Class: ""
   Displays:
@@ -592,6 +592,18 @@ Visualization Manager:
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        keyframes: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /fastlio_nav2/teaser/keyframes
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 28; 30; 32
@@ -643,15 +655,15 @@ Visualization Manager:
     Saved: ~
 Window Geometry:
   Displays:
-    collapsed: false
+    collapsed: true
   Height: 656
-  Hide Left Dock: false
+  Hide Left Dock: true
   Hide Right Dock: false
   Navigation 2:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd00000001000000000000044700000236fc0200000004fb000000100044006900730070006c006100790073010000003d000001b4000000c900fffffffb0000000a00560069006500770073000000010c000000a4000000a400fffffffb00000018004e0061007600690067006100740069006f006e002000320000000148000001960000013900fffffffb0000000800540069006d006501000001f70000007c0000003900ffffff0000006d0000023600000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000001000000000000044700000236fc0200000004fb000000100044006900730070006c006100790073000000003d000001b4000000c900fffffffb0000000a00560069006500770073000000010c000000a4000000a400fffffffb00000018004e0061007600690067006100740069006f006e002000320000000148000001960000013900fffffffb0000000800540069006d006500000001f70000007c0000003900ffffff000004ba0000023600000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Time:
-    collapsed: false
+    collapsed: true
   Views:
     collapsed: false
   Width: 1210

@@ -32,7 +32,10 @@ imu_republish_node:
 
     # RSAIRY 加速度单位是 g，转 m/s² 需乘 9.80665；陀螺已是 rad/s，缩放 1.0。
     acc_scale: 9.80665
-    gyro_scale: 1.0
+    gyro_scale: 1.046
+
+    # yaw 陀螺零偏（rad/s）：静置采样 angular_velocity.z 均值填这里（用 scripts/gyro_bias_sampler.py）。
+    gyro_bias_z: -0.004804
 
     # 补发的协方差（rslidar 未提供）。
     gyro_cov: 0.01
@@ -46,9 +49,9 @@ imu_republish_node:
     # yaw 重力估不出来，协方差置很大表示未知（EKF 用 gyro/轮速融合 yaw，不消费它）。
     yaw_cov: 1.0e6
 
-    # 运动门控：陀螺 z 轴零偏会让 yaw 在静止/直行时持续漂移，而轮速 odom 此时 vyaw≈0
-    # 更可信。开启后订阅轮速 odom，|angular.z| 低于阈值（没在转弯）就清零陀螺 yaw 角速度，
-    # 只在确实转弯时才参考陀螺。阈值 0.03 rad/s ≈ 1.7°/s，可据实际静止抖动微调。
+    # 运动门控：陀螺 z 轴零偏会让 yaw 在直行/无转向指令时持续漂移，而轮速 odom 此时 vyaw≈0
+    # 更可信。开启后订阅 cmd_vel，|angular.z| 低于阈值（没有转向指令）就清零陀螺 yaw 角速度，
+    # 只在有转向指令时才参考陀螺。阈值 0.03 rad/s ≈ 1.7°/s。
     enable_motion_gate: true
     motion_angular_threshold: 0.03
-    odom_topic: /odom
+    cmd_vel_topic: /cmd_vel

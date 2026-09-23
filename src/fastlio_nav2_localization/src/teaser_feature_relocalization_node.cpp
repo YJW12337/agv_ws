@@ -28,6 +28,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <tf2/time.h>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
@@ -833,15 +834,25 @@ DistanceMetrics nearest_error_metrics(
   const Cloud::Ptr & source,
   const Cloud::Ptr & target,
   const double max_error,
-  const double inlier_distance)
+  const double inlier_distance,
+  const bool planar = false)
 {
   DistanceMetrics metrics;
   if (!source || !target || source->empty() || target->empty()) {
     return metrics;
   }
 
+  // 2D 平面度量：把 target/source 都投影到 z=0 再求最近邻，忽略 Z 偏移对门槛的干扰。
+  Cloud::Ptr planar_target = target;
+  if (planar) {
+    planar_target = std::make_shared<Cloud>(*target);
+    for (auto & p : planar_target->points) {
+      p.z = 0.0f;
+    }
+  }
+
   pcl::KdTreeFLANN<Point> tree;
-  tree.setInputCloud(target);
+  tree.setInputCloud(planar_target);
   std::vector<int> indices(1);
   std::vector<float> distances(1);
   const double max_error_sq = max_error > 0.0 ?
@@ -861,8 +872,12 @@ DistanceMetrics nearest_error_metrics(
       continue;
     }
     ++metrics.valid_points;
+    Point query = point;
+    if (planar) {
+      query.z = 0.0f;
+    }
     double nearest_sq = max_error_sq;
-    if (tree.nearestKSearch(point, 1, indices, distances) > 0) {
+    if (tree.nearestKSearch(query, 1, indices, distances) > 0) {
       nearest_sq = std::min(static_cast<double>(distances.front()), max_error_sq);
     }
     const double error = std::sqrt(nearest_sq);
@@ -1088,6 +1103,9 @@ public:
     // 定位算法仍保持串行，避免点云、人工初值和 GICP 同时修改内部状态；
     // map->odom 广播使用不自动挂载的独立 callback group，main 中会交给专用执行器。
     localization_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    // 点云订阅用独立回调组：GICP（relocalize 定时器）耗时远超 relocalization_period_sec，
+    // 若与点云同组会因定时器长期欠账把点云回调饿死，导致 frames_ 冻结、local_tracking 失效。
+    cloud_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     map_odom_callback_group_ = create_callback_group(
       rclcpp::CallbackGroupType::MutuallyExclusive, false);
 
@@ -1103,13 +1121,26 @@ public:
       target_submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(target_submap_topic_, debug_cloud_qos);
       aligned_submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(aligned_submap_topic_, debug_cloud_qos);
     }
+    if (publish_keyframe_markers_) {
+      // 关键帧加载后不变，用 transient_local 让后启动的 RViz 也能立即收到全部关键帧。
+      const auto marker_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+      keyframe_marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+        keyframe_marker_topic_, marker_qos);
+      // 轻量周期发布，放默认回调组即可；2s 一次不会与 GICP/点云回调抢调度。
+      keyframe_marker_timer_ = create_wall_timer(
+        std::chrono::seconds(2),
+        std::bind(&TeaserFeatureRelocalizationNode::publish_keyframe_markers, this));
+      publish_keyframe_markers();
+    }
 
     rclcpp::SubscriptionOptions localization_subscription_options;
     localization_subscription_options.callback_group = localization_callback_group_;
+    rclcpp::SubscriptionOptions cloud_subscription_options;
+    cloud_subscription_options.callback_group = cloud_callback_group_;
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-      pointcloud_topic_, rclcpp::SensorDataQoS(),
+      pointcloud_topic_, rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
       std::bind(&TeaserFeatureRelocalizationNode::cloud_callback, this, std::placeholders::_1),
-      localization_subscription_options);
+      cloud_subscription_options);
     if (enable_motion_gate_) {
       motion_odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         motion_odom_topic_, rclcpp::QoS(50),
@@ -1211,6 +1242,9 @@ private:
     local_tracking_max_yaw_diff_deg_ = declare_parameter<double>("local_tracking_max_yaw_diff_deg", 90.0);
     local_tracking_max_candidates_ = declare_parameter<int>("local_tracking_max_candidates", 8);
     local_tracking_failure_threshold_ = declare_parameter<int>("local_tracking_failure_threshold", 3);
+    enable_local_tracking_yaw_search_ = declare_parameter<bool>("enable_local_tracking_yaw_search", true);
+    local_tracking_yaw_search_step_deg_ = declare_parameter<double>("local_tracking_yaw_search_step_deg", 5.0);
+    local_tracking_yaw_search_steps_ = declare_parameter<int>("local_tracking_yaw_search_steps", 6);
     manual_local_tracking_failure_threshold_ =
       declare_parameter<int>("manual_local_tracking_failure_threshold", 12);
     enable_global_recovery_after_local_tracking_lost_ =
@@ -1253,6 +1287,11 @@ private:
 
     global_map_voxel_leaf_size_ = declare_parameter<double>("global_map_voxel_leaf_size", 0.20);
     target_submap_pose_radius_m_ = declare_parameter<double>("target_submap_pose_radius_m", 8.0);
+    // 方案A：局部跟踪 target 改用「odom prior 固定范围内的历史 keyframe 原始 PCD 合并」，
+    // 替代从 cleaned 全局图球形裁剪。原始 keyframe 单帧自洽、无动态剔除/体素/帧间漂移，
+    // 与 BEVPlace verifier 用的候选 keyframe PCD 一致，用于排查全局图质量导致的 GICP 失败。
+    // 默认 false，保持原有全局图裁剪行为。
+    use_keyframe_target_ = declare_parameter<bool>("use_keyframe_target", false);
 
     enable_feature_range_filter_ = declare_parameter<bool>("enable_feature_range_filter", true);
     feature_min_range_m_ = declare_parameter<double>("feature_min_range_m", 1.0);
@@ -1304,6 +1343,7 @@ private:
     min_candidate_score_margin_ = declare_parameter<double>("min_candidate_score_margin", 5.0);
     max_candidate_translation_m_ = declare_parameter<double>("max_candidate_translation_m", 12.0);
     max_z_diff_m_ = declare_parameter<double>("max_z_diff_m", 1.5);
+    enable_planar_metric_ = declare_parameter<bool>("enable_planar_metric", false);
     max_roll_pitch_deg_ = declare_parameter<double>("max_roll_pitch_deg", 12.0);
     max_map_odom_roll_pitch_deg_ = declare_parameter<double>("max_map_odom_roll_pitch_deg", 5.0);
     max_yaw_correction_deg_ = declare_parameter<double>("max_yaw_correction_deg", 90.0);
@@ -1337,6 +1377,8 @@ private:
     local_submap_topic_ = declare_parameter<std::string>("local_submap_topic", "/fastlio_nav2/teaser/local_submap");
     target_submap_topic_ = declare_parameter<std::string>("target_submap_topic", "/fastlio_nav2/teaser/target_submap");
     aligned_submap_topic_ = declare_parameter<std::string>("aligned_submap_topic", "/fastlio_nav2/teaser/aligned_submap");
+    publish_keyframe_markers_ = declare_parameter<bool>("publish_keyframe_markers", true);
+    keyframe_marker_topic_ = declare_parameter<std::string>("keyframe_marker_topic", "/fastlio_nav2/teaser/keyframes");
     status_topic_ = declare_parameter<std::string>("status_topic", "/fastlio_nav2/teaser/status");
     compact_console_status_ = declare_parameter<bool>("compact_console_status", true);
     console_status_min_period_sec_ = declare_parameter<double>("console_status_min_period_sec", 2.0);
@@ -1375,7 +1417,8 @@ private:
     }
     if (local_tracking_search_radius_m_ <= 0.0 || local_tracking_max_yaw_diff_deg_ < 0.0 ||
       local_tracking_max_candidates_ <= 0 || local_tracking_failure_threshold_ <= 0 ||
-      manual_local_tracking_failure_threshold_ <= 0)
+      manual_local_tracking_failure_threshold_ <= 0 ||
+      local_tracking_yaw_search_step_deg_ <= 0.0 || local_tracking_yaw_search_steps_ < 0)
     {
       throw std::runtime_error("invalid local tracking parameters");
     }
@@ -1489,7 +1532,16 @@ private:
     input_to_internal_ = Eigen::Matrix3f::Identity();
     input_to_internal_h_ = Eigen::Matrix4f::Identity();
 
-    load_global_map();
+    // 全局图仅在非 keyframe 目标时才被使用（cleaned 全局图球形裁剪 target）。
+    // keyframe 目标模式下整条链路（局部跟踪 + 全局重定位/恢复）都用原始 keyframe PCD，
+    // 完全不依赖 cleaned 全局图，因此跳过加载，避免启动加载超大 cleaned PCD（如 2.1GB）卡死。
+    if (!use_keyframe_target_) {
+      load_global_map();
+    } else {
+      RCLCPP_INFO(
+        get_logger(),
+        "Skipped global map load: keyframe target mode does not use the cleaned global map");
+    }
     load_passable_map_if_needed();
     build_scan_context_database();
   }
@@ -1575,10 +1627,23 @@ private:
     const rclcpp::Time & stamp,
     Eigen::Affine3f & odom_t_source)
   {
+    const auto log_result = [this, &source_frame, &stamp](const char * which, const Eigen::Affine3f & t) {
+      const float yaw = std::atan2(t(1, 0), t(0, 0));
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "lookupTF[%s] %s -> %s stamp_age=%.3fs xyz=(%.3f,%.3f,%.3f) yaw=%.2fdeg",
+        which, odom_frame_.c_str(), source_frame.c_str(),
+        (get_clock()->now() - stamp).seconds(),
+        t(0, 3), t(1, 3), t(2, 3), yaw * 180.0 / M_PI);
+    };
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 10000,
+      "TFBUFFER_DUMP:\n%s", tf_buffer_->allFramesAsString().c_str());
     try {
       const auto tf_msg = tf_buffer_->lookupTransform(
         odom_frame_, source_frame, stamp, tf2::durationFromSec(tf_lookup_timeout_sec_));
       odom_t_source = transform_stamped_to_affine(tf_msg);
+      log_result("exact", odom_t_source);
       return true;
     } catch (const std::exception & exact_error) {
       if (!use_latest_tf_on_extrapolation_) {
@@ -1591,6 +1656,7 @@ private:
         const auto latest_tf_msg = tf_buffer_->lookupTransform(
           odom_frame_, source_frame, tf2::TimePointZero, tf2::durationFromSec(tf_lookup_timeout_sec_));
         odom_t_source = transform_stamped_to_affine(latest_tf_msg);
+        log_result("latest", odom_t_source);
         return true;
       } catch (const std::exception & latest_error) {
         RCLCPP_WARN_THROTTLE(
@@ -1670,7 +1736,6 @@ private:
       std::lock_guard<std::mutex> lock(buffer_mutex_);
       latest_stamp_ = rclcpp::Time(msg->header.stamp);
     }
-    try_apply_pending_external_initial_pose();
 
     if (motion_gate_filter_clouds_) {
       std::string reason;
@@ -1743,7 +1808,12 @@ private:
         "reject_external_initial_pose frame=" + frame + " expected=" + map_frame_);
       return;
     }
-    if (has_localization_.load(std::memory_order_acquire)) {
+    // 局部跟踪丢失进入 GLOBAL_RECOVERY 时，允许 BEVPlace 重新注入已验证种子。
+    // 否则 has_localization_ 在丢失后仍为 true，会一直忽略重发种子，
+    // 机器人卡死在全局候选歧义里无法重新锚定。
+    if (has_localization_.load(std::memory_order_acquire) &&
+      mode_ != LocalizationMode::GlobalRecovery)
+    {
       publish_status("ignore_external_initial_pose reason=already_localized");
       return;
     }
@@ -1757,7 +1827,8 @@ private:
   void try_apply_pending_external_initial_pose()
   {
     if (!pending_external_initial_pose_ ||
-      has_localization_.load(std::memory_order_acquire))
+      (has_localization_.load(std::memory_order_acquire) &&
+       mode_ != LocalizationMode::GlobalRecovery))
     {
       pending_external_initial_pose_.reset();
       return;
@@ -1885,6 +1956,7 @@ private:
   void relocalize()
   {
     try_apply_preset_initial_pose();
+    try_apply_pending_external_initial_pose();
 
     std::string motion_gate_reason;
     if (!motion_gate_allows_processing(&motion_gate_reason)) {
@@ -1939,20 +2011,16 @@ private:
         " local_failures=" + std::to_string(local_tracking_failures_) + "/" +
         std::to_string(failure_threshold));
       if (local_tracking_failures_ >= failure_threshold) {
-        if (!enable_global_recovery_after_local_tracking_lost_) {
+        // 手动初值是用户明确指定的最高优先级先验：局部跟踪失败后仍信任 odom 连续性、
+        // 不切全局恢复，避免 BEVPlace/TEASER 自动结果覆盖用户手动选择的位置。
+        // 只有后续某帧 GICP 成功确认（accept_localization_result）才会退出手动锚定状态。
+        if (!enable_global_recovery_after_local_tracking_lost_ || manual_initial_pose_active_) {
           publish_status(
             "wait_odom_prior mode=LOCAL_TRACKING reason=local_tracking_failed "
-            "trust_odom=true automatic_global_relocalization=false local_failures=" +
+            "trust_odom=true automatic_global_relocalization=false manual_prior=" +
+            std::string(manual_initial_pose_active_ ? "true" : "false") +
+            " local_failures=" +
             std::to_string(local_tracking_failures_) + "/" + std::to_string(failure_threshold));
-          return;
-        }
-        if (manual_initial_pose_active_) {
-          manual_initial_pose_active_ = false;
-          mode_ = LocalizationMode::GlobalRecovery;
-          initial_vote_history_.clear();
-          publish_status(
-            "switch_mode mode=GLOBAL_RECOVERY reason=manual_prior_lost "
-            "automatic_global_relocalization=true");
           return;
         }
         mode_ = LocalizationMode::GlobalRecovery;
@@ -2011,6 +2079,7 @@ private:
 
     bool saw_valid = false;
     MatchResult best_match;
+    MatchResult second_match;
     RegistrationAttempt best_attempt;
     Cloud::Ptr best_target_raw(new Cloud);
     std::size_t accepted_candidates = 0;
@@ -2023,7 +2092,11 @@ private:
       }
       const auto candidate_pose = match_pose(candidate);
 
-      const auto target_raw = build_candidate_target_submap(candidate);
+      // keyframe 目标模式下与局部跟踪一致：用候选原始 keyframe PCD 作为 target；
+      // 否则从 cleaned 全局图球形裁剪（此时启动已加载全局图）。
+      const auto target_raw = use_keyframe_target_
+        ? build_keyframe_target_submap(std::vector<MatchResult>{candidate})
+        : build_candidate_target_submap(candidate);
       if (!target_raw || target_raw->empty()) {
         publish_status("reject candidate=" + std::to_string(candidate.candidate_id) + " target_points=0");
         continue;
@@ -2068,6 +2141,7 @@ private:
         best_target_raw = target_raw;
       } else if (score > second_score) {
         second_score = score;
+        second_match = candidate;
       }
     }
 
@@ -2078,12 +2152,18 @@ private:
     if (enable_candidate_uniqueness_check_ && accepted_candidates >= 2) {
       const double margin = best_score - second_score;
       if (margin < min_candidate_score_margin_) {
+        const float dist_m = (match_pose(best_match).translation() - match_pose(second_match).translation()).norm();
         std::ostringstream out;
         out << "reject ambiguous_candidates mode=" << mode_to_string(mode_)
             << " best_score=" << std::fixed << std::setprecision(3) << best_score
             << " second_score=" << second_score
             << " margin=" << margin
-            << " required=" << min_candidate_score_margin_;
+            << " required=" << min_candidate_score_margin_
+            << " best_id=" << best_match.candidate_id
+            << " best_idx=" << match_pose_index(best_match)
+            << " second_id=" << second_match.candidate_id
+            << " second_idx=" << match_pose_index(second_match)
+            << " dist_m=" << std::setprecision(3) << dist_m;
         result.failure_status = out.str();
         return result;
       }
@@ -2116,19 +2196,32 @@ private:
     RegistrationAttempt best_attempt;
     Cloud::Ptr best_target_raw(new Cloud);
 
+    // 方案A：target 由候选 keyframe 原始 PCD 合并（共享），不再逐候选裁剪全局图。
+    // 候选集合本身即「odom prior 固定范围内最近的 keyframe」，故 target 按位置而非按候选。
+    Cloud::Ptr shared_keyframe_target;
+    if (use_keyframe_target_) {
+      shared_keyframe_target = build_keyframe_target_submap(candidates);
+      if (!shared_keyframe_target || shared_keyframe_target->empty()) {
+        result.failure_status = "reject_local_tracking keyframe_target_empty mode=" +
+          std::string(mode_to_string(mode_));
+        return result;
+      }
+    }
+
     for (const auto & candidate : candidates) {
       if (!candidate.valid || !match_has_pose(candidate)) {
         continue;
       }
 
-      const auto target_raw = build_candidate_target_submap(candidate);
+      const auto target_raw =
+        use_keyframe_target_ ? shared_keyframe_target : build_candidate_target_submap(candidate);
       if (!target_raw || target_raw->empty()) {
         publish_status("reject_local_tracking candidate=" + std::to_string(candidate.candidate_id) + " target_points=0");
         continue;
       }
 
       const auto target_registration = prepare_target_registration_cloud(target_raw, prior_map_t_lidar);
-      const auto attempt = run_gicp_with_initial(
+      const auto attempt = run_local_tracking_gicp(
         candidate, prior_map_t_lidar, source_registration, target_registration, latest_frame.odom_t_lidar);
       const auto reasons = evaluate_attempt(candidate, attempt, latest_frame.odom_t_lidar, false, true);
       publish_debug_clouds(source_local_raw, target_raw, attempt.aligned, latest_frame.stamp);
@@ -2346,11 +2439,14 @@ private:
       // 局部跟踪直接使用 poses_optimized.txt 最近 keyframe，不依赖 SC 分数。
       result.sc_distance = 0.0;
       result.yaw_diff_deg = yaw_diff;
+      // 排序只按平面距离，避免朝向差把真正最近的 keyframe 挤出 top-K。
+      // 候选 keyframe 的朝向会作为 GICP 初值朝向（见 run_local_tracking_gicp），
+      // target 子图仍按位置球形裁剪，与朝向无关。
       scored.push_back(ScoredMatch{
         result,
         distance_xy,
         yaw_diff,
-        distance_xy + 0.03 * yaw_diff});
+        distance_xy});
     }
 
     std::sort(scored.begin(), scored.end(), [](const ScoredMatch & lhs, const ScoredMatch & rhs) {
@@ -2405,6 +2501,33 @@ private:
       return std::make_shared<Cloud>();
     }
     return crop_global_map_around_pose(match_pose(candidate), target_submap_pose_radius_m_);
+  }
+
+  // 方案A target：把局部候选（= odom prior 固定范围内最近的 keyframe）各自的原始 PCD
+  // 按各自 map 位姿拼到 map 系，合并成一个共享 target。与全局图裁剪不同，这里不做动态剔除/
+  // 全局体素/帧间漂移，保持每个 keyframe 单帧自洽，和 BEVPlace verifier 的目标一致。
+  Cloud::Ptr build_keyframe_target_submap(const std::vector<MatchResult> & candidates) const
+  {
+    std::vector<Cloud::Ptr> clouds;
+    clouds.reserve(candidates.size());
+    for (const auto & candidate : candidates) {
+      if (!match_has_pose(candidate)) {
+        continue;
+      }
+      const std::size_t pose_index = match_pose_index(candidate);
+      if (pose_index >= poses_.size()) {
+        continue;
+      }
+      try {
+        auto keyframe_local = historical_cloud_to_ros(load_cloud(poses_[pose_index].pcd_path));
+        clouds.push_back(transform_cloud(keyframe_local, match_pose(candidate)));
+      } catch (const std::exception & e) {
+        RCLCPP_WARN(
+          get_logger(),
+          "skip unreadable keyframe PCD (id=%u): %s", candidate.candidate_id, e.what());
+      }
+    }
+    return merge_clouds(clouds);
   }
 
   FeatureCloud prepare_source_feature_cloud(const Cloud::Ptr & source_local) const
@@ -2686,6 +2809,59 @@ private:
     return attempt;
   }
 
+  RegistrationAttempt run_local_tracking_gicp(
+    const MatchResult & candidate,
+    const Eigen::Affine3f & prior_map_t_lidar,
+    const Cloud::Ptr & source,
+    const Cloud::Ptr & target,
+    const Eigen::Affine3f & odom_t_lidar) const
+  {
+    // odom prior 的 yaw 有轮速累积误差，单次 GICP 容易卡在 yaw 局部极小。
+    // 围绕 prior 做小范围多角度 GICP（0° + ±step*N），valid 优先、failed 兜底，取最优。
+    std::vector<double> yaw_offsets{0.0};
+    if (enable_local_tracking_yaw_search_) {
+      for (int step = 1; step <= local_tracking_yaw_search_steps_; ++step) {
+        const double offset_deg = local_tracking_yaw_search_step_deg_ * step;
+        yaw_offsets.push_back(offset_deg);
+        yaw_offsets.push_back(-offset_deg);
+      }
+    }
+
+    // 关键帧自带朝向是比 odom prior yaw 更强的先验：转弯时轮速 odom yaw 漂移会污染 GICP 起点，
+    // 即使关键帧选对也会配不上。这里用关键帧方向替换初值朝向，平移仍用 odom prior 保持连续性，
+    // yaw 搜索围绕关键帧 yaw 做小范围修正（关键帧朝向已准，搜索主要兜底小角度偏差）。
+    Eigen::Affine3f base_pose = prior_map_t_lidar;
+    if (match_has_pose(candidate)) {
+      base_pose.linear() = match_pose(candidate).linear();
+    }
+
+    RegistrationAttempt best_valid;
+    RegistrationAttempt best_failed;
+    bool has_valid = false;
+    bool has_failed = false;
+    for (const double yaw_offset_deg : yaw_offsets) {
+      Eigen::Affine3f hypothesis = base_pose;
+      hypothesis.linear() = Eigen::AngleAxisf(
+        static_cast<float>(yaw_offset_deg * kPi / 180.0),
+        Eigen::Vector3f::UnitZ()).toRotationMatrix() * base_pose.linear();
+
+      const auto attempt = run_gicp_with_initial(
+        candidate, hypothesis, source, target, odom_t_lidar);
+      const auto reasons = evaluate_attempt(candidate, attempt, odom_t_lidar, false, true);
+
+      if (reasons.empty()) {
+        if (!has_valid || attempt_score(attempt) > attempt_score(best_valid)) {
+          best_valid = attempt;
+          has_valid = true;
+        }
+      } else if (!has_failed || attempt_score(attempt) > attempt_score(best_failed)) {
+        best_failed = attempt;
+        has_failed = true;
+      }
+    }
+    return has_valid ? best_valid : best_failed;
+  }
+
   void apply_ground_vehicle_constraint_if_needed(
     RegistrationAttempt & attempt,
     const Cloud::Ptr & source,
@@ -2710,10 +2886,10 @@ private:
     if (!attempt.aligned || attempt.aligned->empty()) {
       pcl::transformPointCloud(*target, *attempt.aligned, Eigen::Matrix4f::Identity());
     }
-    const auto source_metrics =
-      nearest_error_metrics(attempt.aligned, target, fitness_score_max_range_, overlap_distance_m_);
-    const auto target_metrics =
-      nearest_error_metrics(target, attempt.aligned, fitness_score_max_range_, overlap_distance_m_);
+    const auto source_metrics = nearest_error_metrics(
+      attempt.aligned, target, fitness_score_max_range_, overlap_distance_m_, enable_planar_metric_);
+    const auto target_metrics = nearest_error_metrics(
+      target, attempt.aligned, fitness_score_max_range_, overlap_distance_m_, enable_planar_metric_);
     attempt.fitness = source_metrics.mean_squared_error;
     attempt.mean_error_m = source_metrics.mean_error;
     attempt.rmse_m = source_metrics.rmse;
@@ -2959,6 +3135,45 @@ private:
     Eigen::Affine3f converted = Eigen::Affine3f::Identity();
     converted.matrix() = raw_fastlio_to_ros_h_ * raw_pose.matrix() * raw_fastlio_to_ros_h_.inverse();
     return converted;
+  }
+
+  void publish_keyframe_markers()
+  {
+    if (!keyframe_marker_pub_ || poses_.empty()) {
+      return;
+    }
+    visualization_msgs::msg::MarkerArray array;
+    const auto now = get_clock()->now();
+    const std::size_t n = poses_.size();
+    array.markers.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto ros_pose = historical_pose_to_ros(pose_to_affine(poses_[i]));
+      visualization_msgs::msg::Marker marker;
+      marker.header.frame_id = map_frame_;
+      marker.header.stamp = now;
+      marker.ns = "keyframes";
+      marker.id = static_cast<int32_t>(i);
+      marker.type = visualization_msgs::msg::Marker::SPHERE;
+      marker.action = visualization_msgs::msg::Marker::ADD;
+      marker.pose.position.x = ros_pose.translation().x();
+      marker.pose.position.y = ros_pose.translation().y();
+      marker.pose.position.z = ros_pose.translation().z();
+      marker.pose.orientation.w = 1.0;
+      marker.scale.x = marker.scale.y = marker.scale.z = 0.12;
+      // 按建图时间顺序从蓝渐变到黄；起点绿、终点红，便于看出关键帧采集方向。
+      const double t = n > 1 ? static_cast<double>(i) / static_cast<double>(n - 1) : 0.0;
+      marker.color.r = static_cast<float>(0.2 + 0.8 * t);
+      marker.color.g = static_cast<float>(0.4 + 0.4 * t);
+      marker.color.b = static_cast<float>(0.9 * (1.0 - t));
+      marker.color.a = 1.0f;
+      if (i == 0) {
+        marker.color.r = 0.0f; marker.color.g = 1.0f; marker.color.b = 0.0f;
+      } else if (i + 1 == n) {
+        marker.color.r = 1.0f; marker.color.g = 0.0f; marker.color.b = 0.0f;
+      }
+      array.markers.push_back(marker);
+    }
+    keyframe_marker_pub_->publish(array);
   }
 
   Cloud::Ptr historical_cloud_to_ros(const Cloud::Ptr & cloud) const
@@ -3472,6 +3687,9 @@ private:
   double local_tracking_max_yaw_diff_deg_{90.0};
   int local_tracking_max_candidates_{8};
   int local_tracking_failure_threshold_{3};
+  bool enable_local_tracking_yaw_search_{true};
+  double local_tracking_yaw_search_step_deg_{5.0};
+  int local_tracking_yaw_search_steps_{6};
   int manual_local_tracking_failure_threshold_{12};
   bool enable_global_recovery_after_local_tracking_lost_{false};
 
@@ -3513,6 +3731,7 @@ private:
 
   double global_map_voxel_leaf_size_{0.20};
   double target_submap_pose_radius_m_{8.0};
+  bool use_keyframe_target_{false};
 
   bool enable_feature_range_filter_{true};
   double feature_min_range_m_{1.0};
@@ -3562,6 +3781,7 @@ private:
   double min_candidate_score_margin_{5.0};
   double max_candidate_translation_m_{12.0};
   double max_z_diff_m_{1.5};
+  bool enable_planar_metric_{false};
   double max_roll_pitch_deg_{12.0};
   double max_map_odom_roll_pitch_deg_{5.0};
   double max_yaw_correction_deg_{90.0};
@@ -3627,6 +3847,7 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::CallbackGroup::SharedPtr localization_callback_group_;
+  rclcpp::CallbackGroup::SharedPtr cloud_callback_group_;
   rclcpp::CallbackGroup::SharedPtr map_odom_callback_group_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr motion_odom_sub_;
@@ -3639,6 +3860,10 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr local_submap_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr target_submap_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr aligned_submap_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr keyframe_marker_pub_;
+  rclcpp::TimerBase::SharedPtr keyframe_marker_timer_;
+  bool publish_keyframe_markers_{true};
+  std::string keyframe_marker_topic_;
   mutable SCManager scan_context_manager_;
 };
 
