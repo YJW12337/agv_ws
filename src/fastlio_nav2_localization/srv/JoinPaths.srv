@@ -1,0 +1,46 @@
+# 路径拼接请求 — 把多段录制路径按 path_files 的给定顺序拼成一条
+#
+# path_files 的数组顺序 = 最终行驶顺序 (不是按文件名/目录顺序排序)。
+# 每个文件是 path_recorder / map_path_editor 的 recorded_path YAML。
+
+# 要拼接的路径文件, 按行驶顺序排列; 留空 = 沿用节点参数 path_files
+string[] path_files
+
+# 输出 YAML 路径 (绝对路径, 或相对当前工作目录); 留空 = 沿用参数 output_file,
+# 参数也为空时按「第一个输入文件同目录/joined_path_<时间戳>.yaml」命名
+string output_file
+
+# none / translate / chained; 留空 = 沿用参数 join_mode (auto)
+string join_mode
+
+# true = 只做拼接校验 (列出顺序、接缝间隙、总长), 不写文件、不发布
+bool dry_run
+
+# 每段的停靠点表, 必须与 path_files 一一对应 (同长度), "" = 该段没有停靠点表。
+# 合并时对该段施加与路径相同的刚体变换 (none 模式是恒等变换; chained/translate
+# 会跟着平移/转向), 按段顺序首尾相接; 接缝处的重复停靠点留给 waypoint_docking
+# 在加载时按 merge_dock_dist 合并 (保留先出现的那个, 即"到达朝向")。
+string[] dock_points_files
+
+# 合并后的停靠点表输出路径; 留空 = 与路径同名 + "_dock_points.yaml"
+string dock_points_output
+---
+bool success
+string message
+
+# 实际写入的文件绝对路径 (dry_run 时为空)
+string output_file
+int32 point_count
+float64 total_length_m
+
+# 每段一行, 按实际拼接顺序: "1. a.yaml (120点) 起(1.23,4.56) 终(3.21,5.43) 接缝=none"
+string[] segments
+
+# 接缝原始间隙最大值 (m)。none 模式下这个值应该 ≈ 0; 明显偏大 = 顺序错了或坐标系混了
+float64 max_seam_gap_m
+
+# 合并后的停靠点表 (dry_run 或没给 dock_points_files 时为空)
+string dock_points_file
+int32 dock_points_count
+# 每段一行: "1. a_dock.yaml (3点) → 合并后 3 点"
+string[] dock_segments

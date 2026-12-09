@@ -22,6 +22,7 @@ def generate_launch_description():
     bevplace_python = LaunchConfiguration("bevplace_python")
     checkpoint = LaunchConfiguration("checkpoint")
     config = LaunchConfiguration("config")
+    optimizer_config = LaunchConfiguration("optimizer_config")
     run_optimizer = LaunchConfiguration("run_optimizer")
 
     candidate_file = "loop_edges_bevplace_A_all.txt"
@@ -62,7 +63,7 @@ def generate_launch_description():
         name="pose_graph_optimizer_offline_node",
         output="screen",
         parameters=[
-            os.path.join(backend_share, "config", "pose_graph_optimizer_offline.yaml"),
+            optimizer_config,
             {
                 "session_dir": session_dir,
                 "poses_file": "poses_raw.txt",
@@ -102,6 +103,14 @@ def generate_launch_description():
             "config",
             default_value=os.path.join(backend_share, "config", "loop_geometric_verifier.yaml"),
             description="small_gicp 几何验证参数。",
+        ),
+        DeclareLaunchArgument(
+            "optimizer_config",
+            default_value=os.path.join(
+                backend_share, "config", "pose_graph_optimizer_offline.yaml"
+            ),
+            description="离线位姿图优化参数。长路线可用 pose_graph_optimizer_offline_long_route.yaml "
+                        "(放宽 raw consistency 平移门限)。",
         ),
         DeclareLaunchArgument(
             "run_optimizer", default_value="true", description="验证完成后运行离线位姿图优化。"

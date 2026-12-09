@@ -1,0 +1,40 @@
+cmd_vel_safety_stop_node:
+  ros__parameters:
+    # 控制层安全停：接在 velocity_smoother 输出(/cmd_vel)和底盘(/cmd_vel_safe)之间，
+    # 按前方障碍最近距离对线速度线性衰减，硬停线内清零，角速度放行保证原地转弯。
+    input_cmd_vel_topic: /cmd_vel
+    output_cmd_vel_topic: /cmd_vel_safe
+    obstacle_topic: /fastlio_nav2/local_obstacles
+    # 障碍点云被变换到此帧后按 XY 平面距离取最近值；轮速模式为 base_footprint。
+    robot_frame: base_footprint
+
+    # 最近障碍 <= hard_stop_dist 时线速度清零；在 (hard_stop_dist, slow_start_dist]
+    # 之间按 (d - hard_stop_dist) / (slow_start_dist - hard_stop_dist) 线性衰减。
+    hard_stop_dist: 0.20
+    slow_start_dist: 0.50
+
+    # 障碍点云超过该秒数未更新视为过期；false=过期放行(不因传感器抖动卡死)，true=过期停止(更保守)。
+    obstacle_timeout_sec: 0.5
+    stop_on_stale_obstacle: false
+    transform_timeout_sec: 0.10
+
+    # 原地转向门：控制器「角速度明显 + 线速度很小」时清零线速度，把慢弧线硬掰成纯原地转。
+    # 阈值：|角速度| >= rotate_min_angular_vel 且 |线速度| <= rotate_max_linear_vel 时清零。
+    rotate_min_angular_vel: 0.05
+    rotate_max_linear_vel: 0.03
+    # 角速度硬上限：开环占空比底盘转向别给太猛，避免过冲后左右反复修正。
+
+    # ---------------- 输入看门狗：上游静默 = 底盘继续按残留占空比前进 ----------------
+    # 2026-10-15 现场问题：path_follower 到停靠点后平滑收敛到 0、置 FINISHED **就不再发布**，
+    # Nav2 控制器、编排器同理；而底盘 turn_on_robot 只在「收到 cmd_vel」时才把当前的
+    # 内部占空比通过 CAN 发一次，且内部有 STEP_COUNT=10 的「每帧只走 1/10 步」平滑。
+    # 于是它收到的最后几帧零速只把占空比从巡航值降了一部分（按 20Hz 到点后约 11 帧估算，
+    # 262–108/1000，等效仍有 ~0.14 m/s 前进），之后无人再发消息，电机就**一直保持**这个
+    # 残留占空比 → 车到点不停、持续往前爬。底盘侧没有 cmd_vel 看门狗（心跳帧 0x00 只喂
+    # 心跳，不清占空比），所以零速必须由上游**持续**发够（约 1s 量级）才真能刹住。
+    # 开这个看门狗：输入静默超过 input_timeout_sec 后，按 stale_zero_rate_hz 持续发空
+    # Twist，直到再次收到 cmd_vel 自动恢复。正常跟踪时上游 10~20Hz 发布，看门狗不会触发。
+    stale_stop_enabled: true
+    input_timeout_sec: 0.3
+    stale_zero_rate_hz: 20.0
+

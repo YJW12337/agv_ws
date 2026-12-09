@@ -3,6 +3,9 @@
     feature_extract_enable: false
     # 轮速 odom 模式下 FAST-LIO 仅负责去畸变出云，降载以稳定 10Hz：
     # 粗体素(0.5m)+少迭代(2)+短量程(30m)压单帧耗时，避免触发实时丢帧(减负)。
+    # scan_to_map_enable=false：直接跳过 scan-to-map 匹配(match_solve ~57ms/帧)与建图，
+    # 只留 IMU 去畸变 + 发布 /cloud_registered_body，是导航减负的最大头。
+    scan_to_map_enable: false
     point_filter_num: 2
     max_iteration: 2
     filter_size_surf: 0.5
@@ -17,10 +20,14 @@
       mapping_quality_publish_enable: true
       mapping_quality_topic: "/fastlio/mapping_quality"
       realtime_lidar_drop_enable: true
-      max_lidar_buffer_size: 3
-      max_lidar_buffer_latency_ms: 300.0
+      max_lidar_buffer_size: 5
+      max_lidar_buffer_latency_ms: 500.0
       executor_threads: 4
-      lidar_qos_reliable: true
+      # 必须 false：rslidar 驱动以 RELIABLE 发布 /rslidar_points，若这里 RELIABLE 订阅，
+      # 驱动的 publish() 会等本节点逐帧 ACK。FAST-LIO 每帧预处理一旦跟不上，驱动就
+      # pub_ms 涨到 ~225ms、队列打满、DDS 缓冲膨胀，RSS 以 +333MB/30s 泄漏直到被看门狗杀。
+      # 本节点 scan_to_map_enable=false 只做去畸变、又不进定位链路，丢帧无害，BEST_EFFORT 即可。
+      lidar_qos_reliable: false
       lidar_qos_depth: 5
       imu_qos_reliable: false
       imu_qos_depth: 20

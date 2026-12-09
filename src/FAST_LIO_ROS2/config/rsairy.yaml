@@ -25,7 +25,10 @@
       max_lidar_buffer_latency_ms: 300.0
       executor_threads: 4
       # 直连建图优先低延迟：sensor-data 风格 QoS 允许丢旧帧，避免 DDS reliable 补送旧数据。
-      lidar_qos_reliable: true
+      # 必须 false：rslidar_sdk 现在以 BEST_EFFORT 发布 /rslidar_points（各驱动配置里的
+      # ros_cloud_qos_reliable: false）。RELIABLE 订阅端与非可靠发布端不兼容，会收不到任何点云。
+      # BEST_EFFORT 订阅端仍能连 RELIABLE 发布端，所以老配置也兼容。
+      lidar_qos_reliable: false
       lidar_qos_depth: 5
       imu_qos_reliable: false
       imu_qos_depth: 20

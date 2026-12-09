@@ -57,6 +57,17 @@ def generate_launch_description():
             name="rslidar_sdk_node",
             output=output,
             parameters=[{"config_path": rslidar_config}],
+            # 驱动有无界增长（实测 +324MB/30s，涨到 anon-rss 2.9GB 被内核 global_oom 杀）；
+            # 没有 respawn 时它一死点云流永久断掉、建图/定位全部失效，而现场只看到「算法不工作」。
+            # glibc 对大块释放的默认行为会让每帧 2.2MB 的点云缓冲留在进程堆里不还给内核。
+            # 固定 mmap/trim 阈值后大块按 mmap 分配、释放即归还；arena 限制到 2 个。
+            additional_env={
+                "MALLOC_MMAP_THRESHOLD_": "131072",
+                "MALLOC_TRIM_THRESHOLD_": "131072",
+                "MALLOC_ARENA_MAX": "2",
+            },
+            respawn=True,
+            respawn_delay=2.0,
         ),
         Node(
             package="rsairy_to_livox_bridge",

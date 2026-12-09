@@ -1,20 +1,27 @@
 # ============================================================================
 # path_recorder.yaml — 示教路径录制器 参数
+#
+# 注意: path_recorder_launch.py 不加载本文件 (参数都在 launch 里), 这里只作
+# 参数说明的备查表; 用 `--params-file` 手动加载时才生效.
 # ============================================================================
 path_recorder:
   ros__parameters:
     # ---- TF 参考帧 ----
-    robot_frame: "base_footprint"       # 机器人 TF 子帧
-    global_frame: "map"                 # 全局 TF 父帧 (TEASER 提供 map→odom)
+    robot_frame: "base_link"            # 机器人 TF 子帧 (FAST-LIO 当 odom 时只有 base_link)
+    odom_frame: "odom"                  # 录制坐标系, 路径原样存在这一帧里
 
     # ---- 录制参数 ----
     record_rate: 10.0                   # 采样频率 (Hz)
     min_point_distance: 0.05            # 最小采样距离 (m), 静止时不堆积点
-    simplify_epsilon: 0.02              # Douglas-Peucker 简化精度 (m)
+
+    # ---- 存盘抽稀 (只丢点, 不改点) ----
+    path_point_spacing: 5.0             # 每 <= 这么多米留一个路径点 (m)
+    path_corner_tol: 0.15               # 偏离首尾弦超过它的点也保留 (m)
+    inplace_keep_dist: 0.30             # 原地转向: 段内点到段首的最大位移 (m)
+    inplace_keep_yaw_deg: 30.0          # 原地转向: 段内累计转角下限 (deg), 整段保留入/出弯点
 
     # ---- 自动检测 ----
-    auto_record: true                   # 监控 /cmd_vel 自动开始/停止
-    idle_timeout: 3.0                   # cmd_vel 为零超时自动停止 (秒)
+    auto_record: true                   # 监控 /cmd_vel 自动开始
 
     # ---- 输出 ----
     output_dir: "/home/yu/cleaner/mapping_sessions"  # 输出根目录

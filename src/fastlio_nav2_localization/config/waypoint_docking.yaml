@@ -14,14 +14,31 @@ waypoint_docking:
     robot_frame: "base_footprint"          # TF child 帧
     global_frame: "map"                    # TF parent 帧
     points_file: ""                        # 停靠点 YAML 路径 (空 = 不自动加载, 用 ~/load)
-    arrive_tolerance: 0.2                  # 到达判定距离 (m)
-    arrive_yaw_tolerance: 0.25             # 到达判定角度 (rad)
-    default_stay_sec: 5.0                  # 默认停靠时长 (s)
+    arrive_tolerance: 2.0                  # 到达判定距离 (m)；2026-12-04 用户要求 2.0m 内 + 朝向 ±10° 即可
+    arrive_yaw_tolerance: 0.1745           # 到达判定角度 (rad), ±10°
+    # 可选「宽松到达」：follower 停在圈外、但已停稳 arrive_settle_sec 秒时也认。
+    # 2026-12-04 默认关闭（0）；2.0m/10° 已由 arrive_tolerance 覆盖，不再需要停稳前置。
+    arrive_loose_tolerance: 0.0            # m；<=0 关闭
+    arrive_settle_sec: 2.0                 # s（窗口内位置变化 <0.05m、朝向 <3°）
+    default_stay_sec: 10.0                 # 默认停靠时长 (s), 从「纠偏结束」开始计时
+    # 到站后等 BEVPlace 停靠纠偏收工的上限 (s)。停靠计时 stay_sec 在它之后才开始,
+    # 所以单点总耗时 ≈ 等待(最多 60s) + stay_sec(5s)。
+    # 2026-11-07：纠偏改成「中位聚合 + 一致性定稿」后要采 2 个吻合样本，按实测单次尝试
+    # 11s（4 候选；首次含冷缓存 13s）、间隔 3s、到站后第一次尝试延迟 6.2s 推算：
+    # 典型 32s 定稿、被拒一次 ~46s、4 次全用完 55s，故等待放到 60s（比 reloc 端 55s
+    # 时限略长，保证纠偏先收工、车再起步）。成功时 reloc 会发 "docking_correction accept"。
+    # stay_sec 从 30s 降到 5s：纠偏本身已经让车在原地站 30~55s，map->odom 的缓动
+    # 时间常数 3s（3τ≈9s）在这段时间末尾早就收敛，收工后再站 30s 没有作用；
+    # 5s 只是「收工后确认不跳」的余量。若某个停靠点本身有作业需求，单独把它的
+    # stay_sec 调回去即可（停靠点文件里每行的第 4 列会覆盖这里的默认值；
+    # 2026-11-07 已把 5 个 dock_points_*.yaml 的第 4 列统一改成 5.0）。
+    wait_for_correction: true
+    correction_wait_timeout_sec: 70.0
     dock_rate: 10.0                        # 状态机循环频率 (Hz)
     output_dir: "/home/yu/cleaner/mapping_sessions"   # ~/save 保存根目录
     session_name: ""                       # 保存会话名 (空 = 自动用最新会话)
 
     # 停靠点列表 (手动编辑示例)
     dock_points: []
-    #   - [1.0, 2.0, 0.0, 5.0]   # 1号点, 停 5s
+    #   - [1.0, 2.0, 0.0, 10.0]  # 1号点, 停 10s
     #   - [3.5, 4.0, 1.57]        # 2号点, 用默认停靠时长

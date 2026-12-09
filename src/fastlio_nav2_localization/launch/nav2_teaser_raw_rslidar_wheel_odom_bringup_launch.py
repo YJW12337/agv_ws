@@ -43,6 +43,8 @@ def generate_launch_description():
     rviz = LaunchConfiguration("rviz")
     start_turn_on_robot = LaunchConfiguration("start_turn_on_robot")
     turn_on_robot_output = LaunchConfiguration("turn_on_robot_output")
+    heartbeat_period_ms = LaunchConfiguration("heartbeat_period_ms")
+    duty_send_period_ms = LaunchConfiguration("duty_send_period_ms")
     control_diagnostics_enabled = LaunchConfiguration("control_diagnostics_enabled")
     control_diagnostics_path = LaunchConfiguration("control_diagnostics_path")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
@@ -114,6 +116,16 @@ def generate_launch_description():
             description="turn_on_robot 日志输出位置；调试 CAN 打开失败时可设为 screen。",
         ),
         DeclareLaunchArgument(
+            "heartbeat_period_ms",
+            default_value="500",
+            description="底盘心跳周期（ms）。电控要求最慢 2Hz，即 500ms。",
+        ),
+        DeclareLaunchArgument(
+            "duty_send_period_ms",
+            default_value="100",
+            description="占空比控制帧发送周期（ms）。电控要求 10Hz，即 100ms。",
+        ),
+        DeclareLaunchArgument(
             "navigation_log_name",
             default_value=default_navigation_log_name,
             description="当前地图下本轮导航日志的时间目录名。",
@@ -133,7 +145,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "robot_cmd_vel_topic",
             default_value="/cmd_vel",
-            description="转发给 turn_on_robot 的速度控制话题。",
+            description=(
+                "转发给 turn_on_robot 的速度控制话题。遇障处理已移到 RPP，默认 /cmd_vel 直连；"
+                "若启用 cmd_vel_safety_stop_node 则设为 /cmd_vel_safe。"
+            ),
         ),
         DeclareLaunchArgument(
             "publish_tf",
@@ -183,10 +198,16 @@ def generate_launch_description():
                     ),
                     "control_diagnostics_flush_each_row": True,
                     "publish_tf": ParameterValue(publish_tf, value_type=bool),
+                    "cmd_vel_topic": ParameterValue(robot_cmd_vel_topic, value_type=str),
+                    "heartbeat_period_ms": ParameterValue(
+                        heartbeat_period_ms, value_type=int
+                    ),
+                    "duty_send_period_ms": ParameterValue(
+                        duty_send_period_ms, value_type=int
+                    ),
                 }
             ],
             remappings=[
-                ("cmd_vel", robot_cmd_vel_topic),
                 ("odom", "/odom"),
             ],
             condition=IfCondition(start_turn_on_robot),
@@ -198,6 +219,20 @@ def generate_launch_description():
             name="rslidar_sdk_node",
             output=aux_output,
             parameters=[{"config_path": rslidar_config}],
+            # 内存不足时内核 OOM killer 会挑 RSS 最大的进程杀，而驱动往往是最大的那个
+            # （实测 anon-rss 3.2GB 被杀，见 journalctl -k "Out of memory: Killed process ...
+            # rslidar_sdk_nod"）。加了 respawn 后，被杀会 2s 内自动重启，点云流恢复，
+            # 不至于让整轮定位直接死掉（bevplace 那边的 cloud_stall 看门狗会同时报错提醒）。
+            # glibc 对大块释放的默认行为会让每帧 2.2MB 的点云缓冲留在进程堆里不还给内核
+            # （实测 RSS +11~12MB/s）。固定 mmap/trim 阈值后大块按 mmap 分配、释放即归还；
+            # arena 限制到 2 个，避免每个线程各留一个堆区。与 rslidar 驱动其它 launch 一致。
+            additional_env={
+                "MALLOC_MMAP_THRESHOLD_": "131072",
+                "MALLOC_TRIM_THRESHOLD_": "131072",
+                "MALLOC_ARENA_MAX": "2",
+            },
+            respawn=True,
+            respawn_delay=2.0,
             condition=IfCondition(start_rslidar),
         ),
         Node(

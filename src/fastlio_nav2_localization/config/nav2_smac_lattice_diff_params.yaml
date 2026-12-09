@@ -152,7 +152,14 @@ local_costmap:
         marking_cloud:
           topic: /fastlio_nav2/local_obstacles
           data_type: PointCloud2
-          min_obstacle_height: 0.45
+          # 这里的高度带是在 global_frame(odom) 下对点云 z 做**绝对**比较，不是离地高度。
+          # 轮速 odom 模式下 odom 原点在地面、过滤节点发出的 0.45~0.60 m(离地) 点正好落在
+          # 这个带里；但模式F 的 odom 原点是雷达(FAST-LIO camera_init)，地面在 odom z≈-0.28，
+          # 同一批点落在 odom z≈0.17~0.32，被原来的 0.45/0.60 全部丢掉 —— 局部代价地图
+          # 一个障碍都标不上。高度已经由 local_obstacle_cloud_filter_node 在 base_link 下
+          # 精确裁剪(0.45~0.60 m 离地)，这里放宽成兜底：下界留 0.3 m 给 FAST-LIO 的 z 漂移，
+          # 上界不超高 0.9 m 离地。
+          min_obstacle_height: -0.60
           max_obstacle_height: 0.60
           obstacle_min_range: 0.10
           obstacle_max_range: 3.00

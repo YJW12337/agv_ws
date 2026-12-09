@@ -34,6 +34,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <thread>
 #include <atomic>
+#include <chrono>
+#include <utility>
+#include <vector>
 
 namespace robosense
 {
@@ -74,7 +77,10 @@ public:
       return value;
     }
 
-    value = buffer_[current_head];
+    // 必须 move 出来，不能只拷贝：槽位留着那份引用的话，T 是 shared_ptr 时对象引用计数
+    // 永远 >=1，既不会被释放，调用方也没法判断「这是最后一份」而去回收复用。
+    // 实测后果：点云缓冲每被丢一帧就漏 39MB（MAX_POINT_CLOUD_SIZE 预留），驱动内存线性上涨。
+    value = std::move(buffer_[current_head]);
     head_.store((current_head + 1) % Capacity, std::memory_order_release);
 
     return value;
@@ -91,7 +97,7 @@ public:
 
       if (current_head != tail_.load(std::memory_order_acquire))
       {
-        value = buffer_[current_head];
+        value = std::move(buffer_[current_head]);  // 同 pop()：交出槽位持有的那份引用
         head_.store((current_head + 1) % Capacity, std::memory_order_release);
         return value;
       }
@@ -154,7 +160,7 @@ public:
     for (size_t i = 0; i < real_count; ++i)
     {
       size_t index = (current_head + i) % Capacity;
-      out_batch.emplace_back(buffer_[index]);
+      out_batch.emplace_back(std::move(buffer_[index]));  // move 走，槽位不再持有引用
     }
     head_.store((current_head + real_count) % Capacity, std::memory_order_release);
 

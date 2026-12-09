@@ -35,7 +35,15 @@ lidar:
       ros_send_packet_topic: /rslidar_packets
       ros_send_imu_data_topic: /rslidar_imu_data
       ros_send_point_cloud_topic: /rslidar_points
-      ros_queue_length: 100
+      # 点云 83k 点 × 26B ≈ 2.2MB/帧。深度只保留最近 3 帧：发布端或订阅端变慢时丢旧帧，
+      # 不要让队列永久填满、把点云拖到几秒前。
+      ros_queue_length: 3
+      # 发布端 BEST_EFFORT：任何慢订阅者（推理/可视化/TEASER）都拖不住发布线程。
+      # 要求所有订阅者也用 BEST_EFFORT（FAST-LIO 用 rsairy*.yaml 的 lidar_qos_reliable、
+      # TEASER raw 配置用 cloud_qos_reliable，均已为 false）。
+      ros_cloud_qos_reliable: false
+      # 每秒一行发布自诊断（rss/data、sent/dropped、pub_ms、队列深度），排查内存和延迟用。
+      ros_cloud_diag_log_enable: true
       ros_imu_queue_length: 20
       ros_imu_qos_reliable: false
       # 导航时由 runtime logger 统一记录 IMU 到达节奏，避免单独写到地图根目录。

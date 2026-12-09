@@ -277,6 +277,7 @@ inline void DestinationPointCloudRos::sendImuData(const std::shared_ptr<ImuData>
 #ifdef ENABLE_IMU_DATA_PARSE
   #include <sensor_msgs/msg/imu.hpp>
 #endif
+#include <cstdlib>
 #include <sstream>
 
 namespace robosense
@@ -495,13 +496,45 @@ inline void DestinationPointCloudRos::init(const YAML::Node& config)
   size_t ros_queue_length;
   yamlRead<size_t>(config["ros"], "ros_queue_length", ros_queue_length, 100);
 
+  // 点云发布端 QoS。默认保持 RELIABLE（兼容老配置），导航配置里显式设 false。
+  // BEST_EFFORT 的意义：发布线程不会因为任何订阅者没来得及 ACK 而阻塞。
+  // 一帧点云 ~2.2MB，RELIABLE + 慢订阅者(i.e. 推理/可视化) 会把 publish 拖到 200ms+，
+  // 驱动内部队列随即打满、丢帧，RSS 跟着每一帧往上爬。点云本来就是"要最新的"，
+  // 丢旧帧比排队更正确，所以导航链路一律用 BEST_EFFORT。
+  bool ros_cloud_qos_reliable = true;
+  yamlRead<bool>(config["ros"], "ros_cloud_qos_reliable", ros_cloud_qos_reliable, true);
+  rclcpp::QoS cloud_qos(rclcpp::KeepLast(std::max<size_t>(1, ros_queue_length)));
+  if (ros_cloud_qos_reliable)
+  {
+    cloud_qos.reliable();
+  }
+  else
+  {
+    cloud_qos.best_effort();
+  }
+
   static int node_index = 0;
   std::stringstream node_name;
   node_name << "rslidar_points_destination_" << node_index++;
 
   node_ptr_.reset(new rclcpp::Node(node_name.str()));
 
-  pub_ = node_ptr_->create_publisher<sensor_msgs::msg::PointCloud2>(ros_send_topic, ros_queue_length);
+  pub_ = node_ptr_->create_publisher<sensor_msgs::msg::PointCloud2>(ros_send_topic, cloud_qos);
+  RCLCPP_INFO(
+      node_ptr_->get_logger(), "rslidar SDK point cloud publisher QoS: topic=%s reliability=%s depth=%zu",
+      ros_send_topic.c_str(), ros_cloud_qos_reliable ? "reliable" : "best_effort",
+      std::max<size_t>(1, ros_queue_length));
+  // 把 malloc 调优是否真的传进本进程打出来：launch 的 additional_env 配错了不会有任何提示，
+  // 排查内存时第一个要确认的就是这三个值，否则会在「改了没效果」上兜圈子。
+  {
+    const char* mmap_th = std::getenv("MALLOC_MMAP_THRESHOLD_");
+    const char* trim_th = std::getenv("MALLOC_TRIM_THRESHOLD_");
+    const char* arenas = std::getenv("MALLOC_ARENA_MAX");
+    RCLCPP_INFO(
+        node_ptr_->get_logger(),
+        "rslidar SDK malloc tuning: MALLOC_MMAP_THRESHOLD_=%s MALLOC_TRIM_THRESHOLD_=%s MALLOC_ARENA_MAX=%s",
+        mmap_th ? mmap_th : "(unset)", trim_th ? trim_th : "(unset)", arenas ? arenas : "(unset)");
+  }
 
 #ifdef ENABLE_IMU_DATA_PARSE
   std::string ros_send_imu_data_topic;

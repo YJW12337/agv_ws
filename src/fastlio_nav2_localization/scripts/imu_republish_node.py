@@ -93,6 +93,32 @@ class ImuRepublishNode(Node):
         # 在重映射后、运动门控前减去，消除零偏造成的 yaw 漂移（左转/右转不对称的根源）。
         self.gyro_bias_z = float(self.declare_parameter("gyro_bias_z", 0.0).value)
 
+        # ---- 方案1：给 FAST-LIO 的第二路 IMU（保持原始轴序，只做零偏/刻度校准）----
+        # 背景：FAST-LIO 直接订阅 rslidar 的 /rslidar_imu_data，看不到上面的轴重映射、
+        # gyro_scale 和 gyro_bias_z。实测每轮导航 FAST-LIO 的 map->odom 航向都被纠正
+        # +2.0~2.4°（四次里四次同号，是系统性偏差不是噪声），量级与 0.275°/s 的零偏吻合。
+        # 这里额外发一路「轴序、加速度单位（仍是 g）、时间戳（仍是原始雷达时钟）全不变」
+        # 的 IMU，只把 gyro_bias_z 和 gyro_scale 折算进去。把 FAST-LIO 的 common.imu_topic
+        # 指过来即可，extrinsic_R / extrinsic_T 一个字都不用改（因为轴序没变）。
+        # 三个红线：
+        #   1. 时间戳必须用 msg.header.stamp（不能用 use_system_time），要和点云同一时钟域；
+        #   2. 绝不做运动门控：直行时把 yaw 角速度清零会让 FAST-LIO 失去转向观测；
+        #   3. 加速度原样透传（FAST-LIO 自己按 acc_unit_scale=G/mean|a| 归一化，见
+        #      IMU_Processing.hpp:204），所以既不要乘 acc_scale，也不要换成 m/s²。
+        self.publish_raw_axes = bool(
+            self.declare_parameter("publish_raw_axes", True).value
+        )
+        self.raw_axes_topic = str(
+            self.declare_parameter("raw_axes_topic", "/rslidar_imu_calibrated").value
+        )
+        # 空 = 保留输入帧名；填了就覆盖（FAST-LIO 不查 TF，填不填都不影响）。
+        self.raw_axes_frame = str(self.declare_parameter("raw_axes_frame", "").value)
+        # 原始轴序下零偏该落在哪一轴、乘什么符号：由上面的轴映射自动推出，不用手填。
+        # 输出 z 轴 = sign_z * 输入[axis_map_z]，且 gyro_out[2] -= gyro_bias_z，
+        # 等价于让 输入[axis_map_z] -= gyro_bias_z / sign_z。
+        self._raw_bias_index = _AXIS_INDEX[self.axis_map[2]]
+        self._raw_bias_sign = 1.0 if self.sign[2] >= 0.0 else -1.0
+
         # rslidar 不发 orientation，但 robot_localization 的加速度测量雅可比是恒等
         # （ekf.cpp 的 state_to_measurement_subset 直接赋 1），ax/ay/az 不会反向修正
         # roll/pitch，只靠陀螺积分会让姿态随零偏漂移、把去重力带偏、位置积分飞掉。
@@ -139,6 +165,13 @@ class ImuRepublishNode(Node):
         self.sub = self.create_subscription(Imu, self.input_topic, self._on_imu, sub_qos)
         self.pub = self.create_publisher(Imu, self.output_topic, pub_qos)
 
+        # 方案1：给 FAST-LIO 用的「原始轴序 + 已校零偏/刻度」那一路。
+        # 用 reliable 发布，因为 FAST-LIO 的 imu 订阅是 best_effort（reliable 发布者
+        # 同时兼容两种订阅者，反之不兼容）。
+        self.raw_pub = None
+        if self.publish_raw_axes:
+            self.raw_pub = self.create_publisher(Imu, self.raw_axes_topic, pub_qos)
+
         # cmd_vel 仅用于运动门控（判断是否有转向指令）。cmd_vel 未到达时按「直行」处理
         # （清零 yaw 角速度），这是安全的兜底：此时本来也没有转向指令。
         self._latest_cmd_angz = 0.0
@@ -156,6 +189,13 @@ class ImuRepublishNode(Node):
         self.get_logger().info(
             f"订阅 {self.input_topic}(best_effort) -> 发布 {self.output_topic}(reliable, frame={self.output_frame})"
         )
+        if self.publish_raw_axes:
+            axis_name = ["x", "y", "z"][self._raw_bias_index]
+            self.get_logger().info(
+                f"方案1：另发 {self.raw_axes_topic} 给 FAST-LIO（原始轴序、原时间戳、acc 仍为 g；"
+                f"只做 gyro_scale={self.gyro_scale} 和 输入.{axis_name} -= "
+                f"{self.gyro_bias_z / self._raw_bias_sign:.6f}）"
+            )
         if self.enable_motion_gate:
             self.get_logger().info(
                 f"运动门控开：|{self.cmd_vel_topic} angular.z| < {self.motion_angular_threshold} rad/s 时清零陀螺 yaw"
@@ -229,6 +269,43 @@ class ImuRepublishNode(Node):
             out.orientation_covariance[0] = -1.0
 
         self.pub.publish(out)
+
+        # 方案1：同一帧 IMU 再发一路给 FAST-LIO（原始轴序 + 已校零偏/刻度）。
+        if self.raw_pub is not None:
+            self.raw_pub.publish(self._build_raw_axes_msg(msg, gyro_in, acc_in))
+
+    def _build_raw_axes_msg(self, msg: Imu, gyro_in, acc_in) -> Imu:
+        """原始轴序 + 已校零偏/刻度，专供 FAST-LIO（方案1）。
+
+        只动陀螺：raw[i] = gyro_scale·in[i]，并在零偏所在轴再减 gyro_bias_z/sign。
+        加速度原样透传——单位仍是 g，FAST-LIO 自己按 acc_unit_scale=G/mean|a| 归一化；
+        若在这里乘了 acc_scale，FAST-LIO 会算出 scale≈1、加速度被放大 9.8 倍。
+
+        三条与 /imu/data 的关键差别（缺一不可）：
+          - 时间戳用原始 msg.header.stamp（与点云同一雷达时钟域，FAST-LIO 靠它同步）；
+          - 不做运动门控（直行清零 yaw 角速度会让 FAST-LIO 失去转向观测）；
+          - 不发 orientation（FAST-LIO 不用）。
+        """
+        out = Imu()
+        out.header.stamp = msg.header.stamp
+        out.header.frame_id = self.raw_axes_frame or msg.header.frame_id
+
+        gyro_raw = [self.gyro_scale * v for v in gyro_in]
+        gyro_raw[self._raw_bias_index] -= self.gyro_bias_z / self._raw_bias_sign
+
+        out.angular_velocity.x = gyro_raw[0]
+        out.angular_velocity.y = gyro_raw[1]
+        out.angular_velocity.z = gyro_raw[2]
+        out.linear_acceleration.x = acc_in[0]
+        out.linear_acceleration.y = acc_in[1]
+        out.linear_acceleration.z = acc_in[2]
+
+        out.angular_velocity_covariance = self._fill_covariance(self.gyro_cov)
+        out.linear_acceleration_covariance = self._fill_covariance(self.acc_cov)
+        # orientation 无效标记（FAST-LIO 不读，只是别让下游误以为是单位四元数）。
+        out.orientation.w = 1.0
+        out.orientation_covariance[0] = -1.0
+        return out
 
 
 def main(args=None) -> None:

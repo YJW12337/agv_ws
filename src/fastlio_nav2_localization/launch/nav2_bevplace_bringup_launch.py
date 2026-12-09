@@ -26,6 +26,7 @@ def generate_launch_description():
     nav2_params_file = LaunchConfiguration("nav2_params_file")
     lattice_filepath = LaunchConfiguration("lattice_filepath")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
+    teaser_cloud_qos_reliable = LaunchConfiguration("teaser_cloud_qos_reliable")
     bevplace_python = LaunchConfiguration("bevplace_python")
     bevplace_start_delay_sec = LaunchConfiguration("bevplace_start_delay_sec")
     checkpoint = LaunchConfiguration("checkpoint")
@@ -104,7 +105,19 @@ def generate_launch_description():
             default_value=os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml"),
             description="poses_optimized 局部跟踪和 small_gicp 参数。",
         ),
-        DeclareLaunchArgument("pointcloud_topic", default_value="/cloud_registered_imu"),
+        DeclareLaunchArgument(
+            "pointcloud_topic",
+            default_value="/cloud_registered_imu_raw",
+            description="定位点云输入。方案一默认用原始 /rslidar_points 转 ROS 轴后的稳定云"
+            "（不经过 FAST-LIO IMU 去畸变，静止零漂移）；如需回退去畸变云用 pointcloud_topic:=/cloud_registered_imu。",
+        ),
+        DeclareLaunchArgument(
+            "teaser_cloud_qos_reliable",
+            default_value="false",
+            description="TEASER 点云订阅可靠性。默认点云 /cloud_registered_imu_raw 由 raw 节点以 "
+            "BEST_EFFORT 发布，故默认 false；把 pointcloud_topic 换成 /cloud_registered_imu 等 "
+            "RELIABLE 发布端时也建议显式设 true。BEST_EFFORT 订阅同样能接收 RELIABLE 发布端。",
+        ),
         DeclareLaunchArgument(
             "bevplace_python",
             default_value=os.path.join(workspace_root, ".venv", "bevplace", "bin", "python"),
@@ -206,6 +219,7 @@ def generate_launch_description():
                 "nav2_params_file": nav2_params_file,
                 "lattice_filepath": lattice_filepath,
                 "pointcloud_topic": pointcloud_topic,
+                "local_obstacle_input_topic": pointcloud_topic,
                 "start_fastlio": start_fastlio,
                 "start_teaser": "false",
                 "start_nav2": start_nav2,
@@ -222,6 +236,27 @@ def generate_launch_description():
                 "local_obstacle_height_reference_frame": local_obstacle_height_reference_frame,
             }.items(),
         ),
+        # 原始 RSAIRY /rslidar_points 转 ROS 轴，产出 /cloud_registered_imu_raw 供定位使用。
+        # 不经过 FAST-LIO IMU 去畸变，静止时零漂移；是方案一消除定位漂移的关键一环。
+        Node(
+            package="fastlio_nav2_localization",
+            executable="raw_rslidar_to_ros_cloud.py",
+            name="raw_rslidar_to_ros_cloud",
+            output="screen",
+            parameters=[{
+                "input_cloud_topic": "/rslidar_points",
+                "output_cloud_topic": "/cloud_registered_imu_raw",
+                "output_frame_id": "imu_link",
+                "point_filter_num": 2,
+                # 驱动配置 use_lidar_clock=false，stamp 已经是扫描起始时刻的 ROS 时间。
+                # 直接透传：BEVPlace 按 stamp 查 TF 才能配到点云内容真正对应的 odom。
+                # 重打成 now 会把「内容 2s 旧」伪装成「刚采到」，下游 frame_age 永远健康、
+                # TF 查询全部“精确命中”但时刻是错的，运动时误差 = 速度 × 延迟。
+                # 只有雷达时钟重新脱离 ROS 域时才需要设回 True。
+                "restamp_with_ros_time": False,
+            }],
+            condition=IfCondition(start_fastlio),
+        ),
         TimerAction(
             period=bevplace_start_delay_sec,
             actions=[
@@ -231,6 +266,9 @@ def generate_launch_description():
                     name="bevplace_relocalization_node",
                     prefix=bevplace_python,
                     output="screen",
+                    # 崩溃自动拉起（原因见 nav2_bevplace_initial_only_launch.py 同一节点处）。
+                    respawn=True,
+                    respawn_delay=2.0,
                     parameters=[
                         config,
                         {
@@ -290,6 +328,8 @@ def generate_launch_description():
                 {
                     "session_dir": session_dir,
                     "pointcloud_topic": pointcloud_topic,
+                    "cloud_qos_reliable": ParameterValue(
+                        teaser_cloud_qos_reliable, value_type=bool),
                     "map_frame": "map",
                     "odom_frame": "odom",
                     "base_frame": base_frame,

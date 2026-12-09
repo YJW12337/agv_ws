@@ -1,0 +1,73 @@
+# ============================================================================
+# pose_graph_optimizer_offline_long_route.yaml
+#
+# 长路线 (数百米) 专用的离线位姿图优化配置。与 pose_graph_optimizer_offline.yaml
+# 的唯一区别是放宽了 raw consistency 的平移门限:
+#
+#   max_raw_loop_residual_translation_m: 2.0 → 12.0
+#
+# 为什么: FAST-LIO 的累计漂移约 1%/100m。路线一长, 真回环在原始位姿上的残差
+# 必然超过 2m —— 2026-11-04 session (774m, 2935 关键帧) 走回起点时原始位姿
+# 差了 8.1m 水平 + 2.5m 垂直, 53 条 verified 回环全被 2m 门限剪掉, 优化器
+# 一步没动, 地图保留原始漂移 (两头重影)。
+#
+# 使用前提 (必须自己确认, 这个门限本身分不清真回环和重复走廊假回环):
+#   - 回环边在 verified 文件里 fitness 很小 (<0.05)、overlap 很高 (>0.85)
+#   - 相邻多个关键帧给出几乎一致的变换 (cluster 一致性):
+#       cluster_min_distinct_current_ids >= 3, max_cluster_delta_translation_m 0.5
+#   - 真回环通常还能看到明显的垂直/坡道差异被 GICP 抹平; 假回环做不到
+# 优化完务必检查: used 边数 > 0、回环残差小、重建地图起点区域重影消失。
+# 短路线仍然用默认配置 (严格门限), 别用这个。
+# ============================================================================
+pose_graph_optimizer_offline_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_raw.txt
+    loop_edges_file: loop_edges_verified.txt
+    output_poses_file: poses_optimized.txt
+    used_loop_edges_file: loop_edges_used.txt
+    pruned_loop_edges_file: loop_edges_pruned.txt
+    residuals_file: loop_residuals.txt
+
+    prior_xyz_sigma_m: 0.000001
+    prior_rpy_sigma_deg: 0.000001
+    odom_xyz_sigma_m: 0.08
+    odom_rpy_sigma_deg: 1.5
+    loop_xyz_sigma_m: 0.20
+    loop_rpy_sigma_deg: 3.0
+    loop_huber_k: 1.345
+
+    enable_loop_quality_filter: true
+    max_loop_fitness: 0.20
+    min_loop_overlap: 0.50
+    max_loop_sc_distance: 0.25
+    max_loop_translation_m: 2.00
+    # FAST-LIO 原始坐标中 y 是竖直轴；max_loop_abs_z_m 实际按该轴检查高度差。
+    vertical_axis: "y"
+    max_loop_abs_z_m: 0.80
+    max_loop_abs_yaw_correction_deg: 25.0
+
+    # ↓↓↓ 与默认配置的唯一差异: 2.0 → 12.0 (长路线累计漂移) ↓↓↓
+    enable_raw_consistency_filter: true
+    max_raw_loop_residual_translation_m: 12.0
+    max_raw_loop_residual_rotation_deg: 10.0
+
+    # 仍要求附近 loop 互相支持; 长路线闭合处通常是连续十几帧同时命中,
+    # cluster 一致性是这里防假回环的主要保险。
+    enable_cluster_consistency_filter: true
+    cluster_current_id_window: 12
+    cluster_candidate_id_window: 15
+    cluster_min_size: 3
+    cluster_min_distinct_current_ids: 3
+    cluster_min_distinct_candidate_ids: 2
+    max_cluster_delta_translation_m: 0.50
+    max_cluster_delta_rotation_deg: 6.0
+
+    dedup_current_id_window: 12
+    dedup_candidate_id_window: 15
+
+    enable_residual_pruning: true
+    max_residual_prune_passes: 2
+    max_loop_residual_translation_m: 0.80
+    max_loop_residual_rotation_deg: 12.0
+    optimizer_max_iterations: 100

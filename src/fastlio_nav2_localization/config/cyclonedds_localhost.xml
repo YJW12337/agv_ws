@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  本机专用 CycloneDDS 配置：只放宽 participant index 上限，网卡选择交给 ROS_LOCALHOST_ONLY。
+
+  为什么需要它（2026-10-29 实测）：
+  1) ROS2 默认把节点间流量发到 eno1（192.168.1.10，100Mbps/MTU1500）。rslidar 单帧
+     点云 2.2MB、10Hz、两个订阅者 ≈ 20+MB/s，实测 eno1 TX 12.3/12.5 MB/s（98%），
+     驱动发送线程阻塞在内核 sock_alloc_send_pskb，每帧 publish 180ms，只能发 5.5Hz，
+     点云比 IMU 晚约 970ms → 被 FAST-LIO 的 500ms 实时门限整帧丢弃。
+  2) lo 不是 multicast-capable，Cyclone 在 lo 上关掉多播后发现 participant index
+     默认只到 10 个；本 launch 有近 20 个节点，多出来的会报
+     "Failed to find a free participant index for domain 0" 直接起不来。
+     实测 20 个 participant 默认 11 个失败。
+     上限取 120 而不是刚够用的 32：单次 launch 就占 ~14 个索引（每个 rclcpp 节点
+     一个 participant），万一上一份没退干净（比如用 kill -9 杀了 ros2 launch，
+     robot_state_publisher / fastlio_runtime_logger_node 会变成孤儿继续占着索引），
+     32 就只剩十来个空位，新 launch 会有节点随机起不来（表现是 verifier/
+     keyframe_saver 报 rmw_create_node failed to create domain）。索引上限只影响
+     本机端口号（7400+2*index），120 也就到 7640，不冲突。
+
+  注意：这里**不要**再写 <Interfaces><NetworkInterface name="lo"/></Interfaces>。
+  ROS_LOCALHOST_ONLY=1 已经让 rmw_cyclonedds 选 lo，再写一遍会直接报
+  "lo: the same interface may not be selected twice" 起不来。
+
+  3) 收包缓冲（2026-10-30 实测）：rslidar 单帧点云 83k 点 × 26B ≈ 2.2MB，10Hz 就是
+     22MB/s，在 lo 上被切成 34 个 64KB 分片一口气灌进来。内核默认
+     net.core.rmem_max = 208KB，接收缓冲只装得下 2~3 个分片，跟不上就整包丢——
+     而 BEST_EFFORT 丢一个分片等于整帧丢失。实测 UdpRcvbufErrors = 1,352,686，
+     驱动侧 10Hz 稳定发出（sent=10/s queue=0/2），FAST-LIO 的 preprocess 回调
+     只收到 6.7Hz，回调里的 drop_reason 全是 OK（它自己没丢），丢的就在这一段。
+     修法分两步：先放内核上限（sudo，命令见 readme 的「DDS 丢包」一节），再打开
+     文件末尾 <Internal> 段。顺序不能反 —— CycloneDDS 0.10.5 里 @min 既是"申请值"
+     也是"硬下限"，内核给不到就直接判定失败：节点起不来，报
+     "failed to increase socket receive buffer size to at least 16777216 bytes,
+     current is 425984 bytes" + "rmw_create_node: failed to create domain"。
+     所以这段默认是注释掉的，rmem_max 抬上去之后再取消注释。
+     验证：/proc/net/snmp 里 Udp 段的 RcvbufErrors 是否还在涨（见 readme）。
+
+  用法（同一个 DDS 网络里的所有进程都要用，包括底盘 turn_on_robot）：
+    export ROS_LOCALHOST_ONLY=1
+    export CYCLONEDDS_URI=file:///home/yu/cleaner/src/fastlio_nav2_localization/config/cyclonedds_localhost.xml
+
+  副作用：笔记本远程 ros2 topic/RViz 看不到话题。需要远程调试时去掉这两个变量
+  （点云链路会重新被 100Mbps 打满，只适合短时排查）。
+-->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain id="any">
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>120</MaxAutoParticipantIndex>
+    </Discovery>
+    <!--
+      单帧 2.2MB 点云的突发收包缓冲。2026-10-30 已启用（内核 rmem_max=32MB）。
+      *** 这是"申请值+硬下限"：换机器/重装系统后必须先确认
+      *** /etc/sysctl.d/99-ros2-dds-udp.conf 生效（见 readme 的「DDS 丢包」一节），
+      *** 否则下面这段会让本文件的所有进程起不来（原因见上面第 3 条）。
+    -->
+    <Internal>
+      <SocketReceiveBufferSize min="16MB"/>
+    </Internal>
+  </Domain>
+</CycloneDDS>

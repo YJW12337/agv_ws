@@ -82,6 +82,9 @@ def generate_launch_description():
             executable="bevplace_relocalization_node.py",
             name="bevplace_relocalization_node",
             output="screen",
+            # 崩溃自动拉起（原因见 nav2_bevplace_initial_only_launch.py 同一节点处）。
+            respawn=True,
+            respawn_delay=2.0,
             parameters=[
                 config,
                 {

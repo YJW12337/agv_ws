@@ -40,3 +40,7 @@ __pycache__/
 **/FAST_LIO_ROS2/doc/
 **/FAST_LIO_ROS2/PCD/
 **/FAST_LIO_ROS2/Log/
+
+# 第三方相机 SDK (独立 git 仓库, 不纳入本仓库备份)
+# 上游: https://gitee.com/orbbecdeveloper/OrbbecSDK_ROS2.git
+src/OrbbecSDK_ROS2/

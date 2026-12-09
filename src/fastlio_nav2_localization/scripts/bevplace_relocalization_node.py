@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import csv
 import math
+import re
 import sys
-from collections import deque
+import threading
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
@@ -20,7 +22,9 @@ import cv2
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose, PoseArray, TransformStamped
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
 from rclpy.time import Time
@@ -37,6 +41,9 @@ class FrameRecord:
     stamp: Time
     odom_t_lidar: np.ndarray
     points_odom: np.ndarray
+    # 这一帧被本节点收到时的墙上时刻。stamp 用来看「子图时间窗」，arrival 用来看
+    # 「点云内容到底有多旧」——节点自己被 torch 推理卡住几秒时，stamp 与 arrival 会分开。
+    arrival_wall_sec: float = 0.0
 
 
 @dataclass
@@ -322,13 +329,37 @@ class BevplaceRelocalizationNode(Node):
                 ("local_submap_voxel_leaf_size", 0.20),
                 ("min_accumulated_frames", 3),
                 ("max_accumulated_frames", 30),
+                # 子图规模闸门（首次定位除外）：已经定位过之后，子图少于这么多帧就不发起
+                # BEVPlace 尝试，继续等静止帧攒够。
+                # 拐角停转的「停—转—停」里有一串 1s 级假静止，每次都清空子图，于是 attempt
+                # 常拿 7~10 帧（1~2s）的碎子图去检索：实测 desc 0.23~0.40、RANSAC 内点比
+                # 0.08~0.19（≈瞎猜），结果在 1m 量级乱跳，验证器必然判不一致；攒到 27~40 帧时
+                # desc 0.08、内点比 0.45~0.51，结果彼此只差几厘米。取 15（≈静止 3~5s）。
+                ("min_attempt_frames", 15),
+                # 子图点云的「内容年龄」上限（墙钟秒，<=0 关闭）：
+                # 本节点一次尝试要跑 torch 推理 + RANSAC，实测在繁忙的 Jetson 上会把
+                # 回调队列压住好几秒（日志里 srccloud_age 到过 15s+）。积压期间子图里全是
+                # 旧位置的点，用它配出来的位姿是「几秒前的位置」，再拿去做 map->odom 锚点
+                # 就会按「速度 × 滞后」固化错误（实测 1.0~1.8m），停车后所有测量都与这个
+                # 被污染的锚点对不上，门限全拒 → 看起来像定位死锁。
+                # 所以：太老的帧不进子图，最新帧都过期就整次跳过快（宁可不定位，也别锚偏）。
+                ("max_frame_age_sec", 3.0),
+                ("enable_submap_age_guard", True),
+                # 多线程执行器线程数（>=2）。见 main() 里的说明：TF 不能跟 torch 抢同一条线程。
+                ("executor_threads", 3),
                 ("relocalization_period_sec", 2.0),
                 ("auto_retry_until_localized", True),
                 ("retry_translation_m", 0.50),
                 ("retry_yaw_deg", 10.0),
                 ("stationary_retry_period_sec", 6.0),
+                ("cloud_stall_timeout_sec", 3.0),
                 ("verifier_result_timeout_sec", 30.0),
                 ("use_latest_tf_on_extrapolation", True),
+                # 点云按 stamp 查不到 odom TF 时先挂起等 FAST-LIO 追上，别立刻用「最新 TF」凑
+                # （最新 TF 配的不是这一帧的时刻，会按「速度 × 错位时间」把 map->odom 配歪；
+                # FAST-LIO 发布 odom 比点云晚约 0.3s，实测 27~30% 的帧会走这条路）。
+                # 0 = 关闭等待（恢复旧行为：立刻回退/丢帧）。
+                ("odom_tf_wait_sec", 0.5),
                 ("bev_variant", "A_all"),
                 ("bev_range_m", 40.0),
                 ("bev_resolution_m", 0.4),
@@ -346,6 +377,10 @@ class BevplaceRelocalizationNode(Node):
                 ("min_ransac_inlier_ratio", 0.20),
                 ("enable_descriptor_gicp_fallback", True),
                 ("descriptor_gicp_fallback_top_k", 3),
+                # 数据库 npz 只存了 ids/descriptors（没有 local_feats）时，每个检索候选都要
+                # 现场跑一次 CUDA 前向（实测 0.090s/次，且带一次 cuda.empty_cache）。这里保留
+                # 最近 N 个关键帧的 local_feat 做有界缓存，见 ensure_entry_local_feat。
+                ("local_feat_cache_size", 12),
                 # 仅对发给 verifier 的副本预处理；完整点云仍用于 A_all query。
                 ("verifier_source_voxel_leaf_size", 0.40),
                 ("verifier_source_enable_range_filter", True),
@@ -365,6 +400,98 @@ class BevplaceRelocalizationNode(Node):
                 ("require_local_tracking_accept", False),
                 ("enable_hibernate_after_localized", True),
                 ("lost_tracking_trigger_keywords", ["switch_mode mode=GLOBAL_RECOVERY"]),
+                ("enable_motion_stop_submap_reset", True),
+                # 2026-11-30 放宽（用户要求）：停靠点的车在停稳收尾时还会溜 4~5cm/s，
+                # 原来的 0.05m/s+3 帧会把它判成"又动了"→ 到站纠偏被 abort_moving 掐掉
+                # （11-30 15:46 轮停靠点 #4 就是 2s 溜 9cm 被掐）。行进中的真实起步是
+                # ≥0.12m/s、原地转 ≥0.4rad/s，放宽到 0.10m/s / 0.08rad/s + 5 帧不会误判。
+                ("motion_stop_linear_threshold", 0.10),
+                ("motion_stop_angular_threshold", 0.08),
+                ("motion_stop_confirm_frames", 5),
+                # ---- 停靠点纠偏（2026-10-30）----
+                # 路径跟踪到达临时停靠点停稳后，不做全局检索，只在「当前里程计推算的 map 位置
+                # 周围 docking_correction_radius_m 内」检索关键帧并修正 map->odom。
+                # 触发源是 waypoint_docking 的状态话题（到达时发一次「停靠中 #N」），命中关键词
+                # 即启动一次「一次性」纠偏：唤醒 → 攒静止帧 → 局部检索 → verifier 验证 →
+                # 采纳后重新休眠。超时/次数用完/车又动了都会收工，不会在停靠点空转烧 CPU。
+                ("enable_docking_correction", True),
+                ("docking_correction_status_topic", "/waypoint_docking/status"),
+                ("docking_correction_trigger_keywords", ["停靠中"]),
+                ("docking_correction_radius_m", 10.0),
+                # 第 1 个样本被采纳后，后续样本的检索半径收到这个值（<=0 关闭）。
+                # 第 1 次是「抽奖」，抽中以后后续只做「确认」：在刚采纳的位置附近再配一次，
+                # 而不是把 10m 内 130 个关键帧重新赌一遍。这样两票吻合几乎必然发生，
+                # 定稿快、也不会出现两票落在不同地点导致 agg_pending 空转到超时。
+                ("docking_correction_refine_radius_m", 5.0),
+                # 一次纠偏的总时限（墙钟秒）。
+                # 4 候选时单次尝试约 11s、间隔 3s；两票吻合典型 25s，中途被拒一次约 40s，
+                # 4 次全用完约 55s。停靠时长不够时会由「车又动了」提前收工。
+                ("docking_correction_timeout_sec", 55.0),
+                ("docking_correction_max_attempts", 4),
+                # 两次尝试的最小间隔：verifier 一次 small_gicp 要 1~3s，密集重试只会排队。
+                ("docking_correction_retry_period_sec", 4.0),
+                # 局部检索为空时的兜底。默认 false：停靠纠偏必须是「就地小修」，
+                # 一旦回退全局就可能跳到相似的另一条走廊/另一个簇。
+                ("docking_correction_fallback_to_global", False),
+                # 要求车确实停稳（相邻帧速度低于 motion_stop_* 阈值）才发起。
+                ("docking_correction_require_stationary", True),
+                # ---- 方案3：行进中周期纠偏（2026-11-07）----
+                # 停车纠偏只在停靠点（几十米才一次）发生，直线段中间完全无人纠偏：
+                # 实测每轮导航 FAST-LIO 的 map->odom 航向都被改 +2.0~2.4°，40m 直线
+                # 就是 1.4m 横向偏差，而直线跟踪的基准是「车自己当前位姿」，控制器
+                # 天生看不见这个整体旋转（见 path_follower 的 ip_line_x_）。
+                # 这里补一个「每跑够 running_correction_distance_m 就用现有局部检索
+                # + GICP + 跳变门再对一次」的安全网，动作和停靠纠偏完全一样，只是
+                # 不要求停稳、只用局部检索、次数更少。默认开启，任何一项出问题都可以
+                # 把 enable_running_correction 设 false 一键回到旧行为。
+                ("enable_running_correction", True),
+                # 触发条件：odom 位移达到这个距离（且距上次纠偏超过 min_interval）。
+                # 取 12m 是和「每段直线 ~40m、漂移 ~0.05°/m」折中：太密会频繁唤醒
+                # torch（Jetson 上每次尝试 ~2~5s CPU/GPU），太疏就起不到兜底作用。
+                ("running_correction_distance_m", 12.0),
+                ("running_correction_min_interval_sec", 20.0),
+                # 局部检索半径。比停靠纠偏的 10m 还小：车在动，远处关键帧更容易
+                # 撞上「同走廊长得像」的错误地点，宁可在估计值附近小范围修正。
+                ("running_correction_radius_m", 8.0),
+                # 本轮纠偏的第一个样本被采纳后，后续样本只在其附近确认（<=0 关闭）。
+                ("running_correction_refine_radius_m", 4.0),
+                ("running_correction_timeout_sec", 25.0),
+                # 2 次：运动中 odom 每走 >0.5m，verifier 的中位聚合窗口就会被判成
+                # 「新一次停留」而重置（consistency_reset_odom_dist_m），运动中必然
+                # 攒不满共识。所以这里不指望多票定稿，第 1 票（已过 fitness/overlap/
+                # 跳变门）就收工，第 2 票只是第 1 票被拒时的补测。
+                ("running_correction_max_attempts", 2),
+                # 运动中子图持续在刷新，不需要停稳等待；重试间隔取 2s（verifier 一次
+                # small_gicp 1~3s，再密就只是排队）。
+                ("running_correction_retry_period_sec", 2.0),
+                # 绝不要求停稳：这个功能的意义就是在「车在走」的时候纠偏。
+                ("running_correction_require_stationary", False),
+                # 绝不回退全局：运动中一旦全局检索跳到别的走廊，map->odom 会当场被
+                # 拉走最多 2.5m（跳变门上限），车正在走，这是最危险的失败模式。
+                ("running_correction_fallback_to_global", False),
+                # 「第 1 票就收工」：true 时 accept 即结束本轮（与停靠纠偏的「等中位
+                # 窗口定稿」不同，原因见 running_correction_max_attempts 的注释）。
+                ("running_correction_stop_on_accept", True),
+                # 行进中纠偏的落地方式（三选一，改这一项即可来回切换）：
+                #   full      = 现状，yaw 和平移一起应用。一票过门就落地，实测 2026-11-12
+                #               run1 在 15:29:00/15:29:59 两次低重叠采纳把锚点平移了
+                #               1.48m/1.88m（累计 3.4m），随后 6 次正确匹配因 3.5m >
+                #               max_map_odom_jump_m 全被跳变门挡掉，偏差就这么留下了。
+                #   yaw_only  = A 方案（推荐）。行进中只落地「旋转」，且绕机器人当前位置
+                #               转（不改变车的 map 坐标）；平移一律不落地，等停靠点静止后
+                #               的三票中位再修正。单次旋转上限见验证器的
+                #               running_correction_max_yaw_deg。
+                #   disabled  = B 方案，完全不发起行进中纠偏（等价 enable_running_correction
+                #               设 false，但这里是一处开关，方便 A/B 来回切）。
+                # 注意：yaw_only/disabled 只影响「行进中」这一路；停靠纠偏永远走 full。
+                ("running_correction_mode", "yaw_only"),
+                # 进程被拉起后的恢复（launch respawn / 手动重启）：启动时如果 map->odom 已经
+                # 在发布（验证器的锚点还在、publish_localization_seed 关着时它会一直发），
+                # 说明定位没丢，没必要再跑一次全局检索（慢，而且是错地点匹配的主要来源）。
+                # 直接按「已定位」恢复：跳过全局重定位，立刻做一次局部检索 + 姿态修正，
+                # 之后按 running_correction_distance_m 的周期继续。
+                # 关掉（false）= 老行为：重启后一定先做全局检索。
+                ("resume_from_existing_map_odom", True),
             ],
         )
         self.session_dir = Path(self.get_parameter("session_dir").value)
@@ -379,7 +506,14 @@ class BevplaceRelocalizationNode(Node):
         self.local_submap_radius_m = float(self.get_parameter("local_submap_radius_m").value)
         self.local_submap_voxel_leaf_size = float(self.get_parameter("local_submap_voxel_leaf_size").value)
         self.min_accumulated_frames = int(self.get_parameter("min_accumulated_frames").value)
+        self.min_attempt_frames = int(self.get_parameter("min_attempt_frames").value)
         self.max_accumulated_frames = int(self.get_parameter("max_accumulated_frames").value)
+        self.max_frame_age_sec = float(self.get_parameter("max_frame_age_sec").value)
+        self.enable_submap_age_guard = bool(
+            self.get_parameter("enable_submap_age_guard").value
+        )
+        if self.enable_submap_age_guard and self.max_frame_age_sec <= 0.0:
+            raise ValueError("enable_submap_age_guard=true 时 max_frame_age_sec 必须大于 0")
         self.auto_retry_until_localized = bool(self.get_parameter("auto_retry_until_localized").value)
         self.retry_translation_m = float(self.get_parameter("retry_translation_m").value)
         self.retry_yaw_deg = float(self.get_parameter("retry_yaw_deg").value)
@@ -387,11 +521,17 @@ class BevplaceRelocalizationNode(Node):
             self.get_parameter("stationary_retry_period_sec").value
         )
         self.verifier_result_timeout_sec = float(self.get_parameter("verifier_result_timeout_sec").value)
+        self.cloud_stall_timeout_sec = float(self.get_parameter("cloud_stall_timeout_sec").value)
         if self.stationary_retry_period_sec <= 0.0:
             raise ValueError("stationary_retry_period_sec 必须大于 0")
+        if self.cloud_stall_timeout_sec <= 0.0:
+            raise ValueError("cloud_stall_timeout_sec 必须大于 0")
         self.use_latest_tf_on_extrapolation = bool(
             self.get_parameter("use_latest_tf_on_extrapolation").value
         )
+        self.odom_tf_wait_sec = float(self.get_parameter("odom_tf_wait_sec").value)
+        if self.odom_tf_wait_sec < 0.0:
+            raise ValueError("odom_tf_wait_sec 不能小于 0")
         self.bev_variant = str(self.get_parameter("bev_variant").value)
         self.bev_range_m = float(self.get_parameter("bev_range_m").value)
         self.bev_resolution_m = float(self.get_parameter("bev_resolution_m").value)
@@ -399,6 +539,12 @@ class BevplaceRelocalizationNode(Node):
         self.ground_z_min_m = float(self.get_parameter("ground_z_min_m").value)
         self.ground_z_max_m = float(self.get_parameter("ground_z_max_m").value)
         self.top_k_candidates = int(self.get_parameter("top_k_candidates").value)
+        # local_feat 有界缓存（见 ensure_entry_local_feat）。hit/miss 计数用于验证加速是否真生效。
+        self.local_feat_cache_size = max(0, int(self.get_parameter("local_feat_cache_size").value))
+        self.local_feat_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
+        self.local_feat_cache_lock = threading.Lock()
+        self.local_feat_cache_hits = 0
+        self.local_feat_cache_misses = 0
         self.max_descriptor_distance = float(self.get_parameter("max_descriptor_distance").value)
         self.enable_odom_local_search = bool(self.get_parameter("enable_odom_local_search").value)
         self.local_search_radius_m = float(self.get_parameter("local_search_radius_m").value)
@@ -439,8 +585,111 @@ class BevplaceRelocalizationNode(Node):
         self.lost_tracking_trigger_keywords = list(
             self.get_parameter("lost_tracking_trigger_keywords").value
         )
+        self.enable_motion_stop_submap_reset = bool(
+            self.get_parameter("enable_motion_stop_submap_reset").value
+        )
+        self.motion_stop_linear_threshold = float(
+            self.get_parameter("motion_stop_linear_threshold").value
+        )
+        self.motion_stop_angular_threshold = float(
+            self.get_parameter("motion_stop_angular_threshold").value
+        )
+        self.motion_stop_confirm_frames = int(
+            self.get_parameter("motion_stop_confirm_frames").value
+        )
+        # ---- 停靠点纠偏 ----
+        self.enable_docking_correction = bool(
+            self.get_parameter("enable_docking_correction").value
+        )
+        self.docking_correction_status_topic = str(
+            self.get_parameter("docking_correction_status_topic").value
+        )
+        self.docking_correction_trigger_keywords = [
+            str(kw) for kw in self.get_parameter("docking_correction_trigger_keywords").value
+        ]
+        self.docking_correction_radius_m = float(
+            self.get_parameter("docking_correction_radius_m").value
+        )
+        self.docking_correction_refine_radius_m = float(
+            self.get_parameter("docking_correction_refine_radius_m").value
+        )
+        self.docking_correction_timeout_sec = float(
+            self.get_parameter("docking_correction_timeout_sec").value
+        )
+        self.docking_correction_max_attempts = int(
+            self.get_parameter("docking_correction_max_attempts").value
+        )
+        self.docking_correction_retry_period_sec = float(
+            self.get_parameter("docking_correction_retry_period_sec").value
+        )
+        self.docking_correction_fallback_to_global = bool(
+            self.get_parameter("docking_correction_fallback_to_global").value
+        )
+        self.docking_correction_require_stationary = bool(
+            self.get_parameter("docking_correction_require_stationary").value
+        )
+        if self.docking_correction_timeout_sec <= 0.0:
+            raise ValueError("docking_correction_timeout_sec 必须大于 0")
+        if self.docking_correction_radius_m <= 0.0:
+            raise ValueError("docking_correction_radius_m 必须大于 0")
+
+        # ---- 方案3：行进中周期纠偏 ----
+        self.enable_running_correction = bool(
+            self.get_parameter("enable_running_correction").value
+        )
+        self.running_correction_distance_m = float(
+            self.get_parameter("running_correction_distance_m").value
+        )
+        self.running_correction_min_interval_sec = float(
+            self.get_parameter("running_correction_min_interval_sec").value
+        )
+        self.running_correction_radius_m = float(
+            self.get_parameter("running_correction_radius_m").value
+        )
+        self.running_correction_refine_radius_m = float(
+            self.get_parameter("running_correction_refine_radius_m").value
+        )
+        self.running_correction_timeout_sec = float(
+            self.get_parameter("running_correction_timeout_sec").value
+        )
+        self.running_correction_max_attempts = int(
+            self.get_parameter("running_correction_max_attempts").value
+        )
+        self.running_correction_retry_period_sec = float(
+            self.get_parameter("running_correction_retry_period_sec").value
+        )
+        self.running_correction_require_stationary = bool(
+            self.get_parameter("running_correction_require_stationary").value
+        )
+        self.running_correction_fallback_to_global = bool(
+            self.get_parameter("running_correction_fallback_to_global").value
+        )
+        self.running_correction_stop_on_accept = bool(
+            self.get_parameter("running_correction_stop_on_accept").value
+        )
+        self.running_correction_mode = str(
+            self.get_parameter("running_correction_mode").value
+        ).strip().lower()
+        if self.running_correction_mode not in ("full", "yaw_only", "disabled"):
+            raise ValueError(
+                "running_correction_mode 只能是 full / yaw_only / disabled，"
+                f"收到 {self.running_correction_mode!r}"
+            )
+        if self.running_correction_distance_m <= 0.0:
+            raise ValueError("running_correction_distance_m 必须大于 0")
+        if self.running_correction_radius_m <= 0.0:
+            raise ValueError("running_correction_radius_m 必须大于 0")
+        self.resume_from_existing_map_odom = bool(
+            self.get_parameter("resume_from_existing_map_odom").value
+        )
+        if self.running_correction_timeout_sec <= 0.0:
+            raise ValueError("running_correction_timeout_sec 必须大于 0")
 
         self.frames: Deque[FrameRecord] = deque()
+        # 点云回调与「尝试」回调现在跑在不同线程上（见下方 cloud_cb_group）：一次尝试要
+        # 跑 torch + 等 verifier，耗时十几秒，期间必须让点云继续进队，否则子图内容在
+        # 判定结束时已经过期。frames 是两边唯一共享的可变状态，用一把可重入锁保护。
+        self._frames_lock = threading.RLock()
         self.database: List[DatabaseEntry] = []
         self.model = None
         self.torch = None
@@ -448,14 +697,84 @@ class BevplaceRelocalizationNode(Node):
         self.has_localized_once = False
         self.cloud_sub_active = True
         self.awaiting_verifier = False
+        # 回执「对号入座」：每次提交尝试拿一个**全局递增**的序号（跨唤醒、跨纠偏轮次都不
+        # 重复），随候选元数据发给验证器，验证器把它原样回显在 accept/reject 里。
+        # 用途：验证器出结论要 4~7s，本节点 5s 就超时发下一次尝试了，于是上一次尝试的回执
+        # 经常在「已经在等下一次」之后才到。旧实现会把那条回执当成当前尝试的结论——
+        # 2026-11-12 run2 就是这么把第 1 次尝试的 accept 记成 attempts=2/2 的。
+        self.verdict_seq = 0
+        self.awaiting_verdict_seq = 0
+        # 每个 attempt 序号对应的模式：running / docking / auto_retry。
+        # 停靠纠偏只认自己发起的 full attempt，running 的迟到回执不能算到它头上。
+        self._attempt_modes = {}
+        self.late_verdict_count = 0
         self.last_attempt_odom_t_lidar: Optional[np.ndarray] = None
         self.last_attempt_stamp: Optional[Time] = None
+        # 「静止重试」的墙上时钟基准。点云时间戳不可靠（RSAIRY 原始 stamp 走得比真实时间慢，
+        # 且会随驱动状态停滞），单靠点云时间差会在点云断流时永远停在 0，导致重试静默失效。
+        self.last_attempt_wall_sec: Optional[float] = None
+        # 点云断流看门狗：最后一次收到有效点云的墙上时刻 + 告警去抖计数。
+        self.last_frame_wall_sec = self.wall_now_sec()
+        self.cloud_stall_status_count = 0
+        # 是否已经收到过第一帧点云。本节点比雷达驱动先起（驱动开 socket 要 8~10s），
+        # 不区分的话启动时必然先报一条断流 ERROR「无法继续全局重定位」，纯属误导。
+        self.cloud_received_once = False
         self.verifier_wait_started_ns = 0
         self.attempt_count = 0
         self.waiting_motion_status_count = 0
         self.latest_tf_fallback_count = 0
+        # 按 stamp 精确查到 odom TF 的帧数：与 latest_tf_fallback_count 一起用来说明
+        # 「BEVPlace 拿到的 odom 到底是不是这一帧对应的那个时刻的」。
+        self.exact_tf_lookup_count = 0
+        # 按 stamp 查不到时先挂起等待的帧（等 odom TF 追上再入子图），以及丢弃计数。
+        self.pending_odom_frames: List[List[object]] = []   # [[deadline_wall_sec, msg], ...]
+        self._pending_odom_lock = threading.Lock()
+        self.odom_tf_deferred_count = 0
+        self.odom_tf_dropped_count = 0
+        self.stale_submap_status_count = 0
 
-        self.tf_buffer = Buffer(cache_time=Duration(seconds=20))
+        # ---- 停靠点纠偏状态 ----
+        # correction_active：正在做「停靠就地纠偏」。它把 behave 从「找不找得到」变成
+        # 「一次性任务」：不受「必须移动过 odom」门限、只走局部检索、到点收工。
+        self.correction_active = False
+        # 当前纠偏属于哪一种："" / "docking"（停靠点，要求停稳、多票定稿）/
+        # "running"（方案3 行进中，不要求停稳、第 1 票收工）。同样置位 correction_active，
+        # 这样 try_relocalize / verifier_status_callback 里所有既有判断都不用改。
+        self.correction_mode = ""
+        self.correction_attempts = 0
+        # 本次纠偏期间是否真的停稳过。用来区分「刚到站还在溜车」和「停够了又开走」：
+        # 只有停稳过之后检测到运动才提前收工，避免到站那一刻的一点溜车就把纠偏掐掉。
+        self.correction_saw_stop = False
+        self.correction_deadline_wall_sec = 0.0
+        self.correction_count = 0
+        self.correction_result = ""
+        # 本次纠偏是否已经有过被 verifier 采纳的样本。有的话后续检索半径收到
+        # docking_correction_refine_radius_m：后期样本只做「确认」，不再重新赌一个地点。
+        self.correction_has_accept = False
+
+        # ---- 方案3（行进中周期纠偏）状态 ----
+        self.running_correction_count = 0
+        # 上次一轮 running 纠偏收工的墙上时刻：用 min_interval 防止「刚结束又立刻触发」。
+        self.running_last_end_wall_sec = 0.0
+        # odom 平面里程累计：只看 odom->lidar 自己的位移（不掺 map->odom），
+        # 因为触发条件要的是「车觉得自己跑了多远」，和定位对错无关。
+        self._running_odom_xy: Optional[np.ndarray] = None
+        self._running_distance_since_correction = 0.0
+
+        # 运动/静止检测状态：用于「移动→停止」时清空被糊点云污染的子图。
+        self._prev_frame_odom_t_lidar: Optional[np.ndarray] = None
+        self._prev_frame_stamp: Optional[Time] = None
+        self._is_stopped = True
+        self._consecutive_static_frames = 0
+        self._consecutive_moving_frames = 0
+        self._skip_moving_log_count = 0
+        self._waiting_frames_status_count = 0
+
+        # 缓存放宽到 60s：本节点一次尝试会占用执行器线程十几秒，点云回调可能被推迟到这个
+        # 量级才轮到（此时才去按 stamp 查 odom）。10s 默认值会让这类查询查不到、退化成
+        # 「最新 TF」，把「点云内容」和「odom 时刻」错开。verifier 那边同理（见 C++ 的
+        # kTfCacheTimeSec），两边必须都能覆盖「一次判定的耗时」。
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=60))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.tf_broadcaster = TransformBroadcaster(self)
 
@@ -464,7 +783,15 @@ class BevplaceRelocalizationNode(Node):
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=5,
         )
-        self.cloud_sub = self.create_subscription(PointCloud2, self.pointcloud_topic, self.cloud_callback, sensor_qos)
+        # 点云回调放进独立互斥组：节点其余回调（下面的 timer 等）默认共用一个互斥组，
+        # 一次尝试在里面跑满十几秒，点云回调会被一起卡住 —— 表现为「判定时子图是新鲜的，
+        # 判定结束时源点云已经过去十几秒」，verifier 那边按 stamp 查 odom 必然查不到
+        # （tf2 缓存默认只有 10s），退回最新 TF 后按 v×Δt 假跳变拒绝正确候选（实测 1.79m/3.2°）。
+        # 分成两个互斥组后，点云在另一次线程上继续进队。
+        self.cloud_cb_group = MutuallyExclusiveCallbackGroup()
+        self.cloud_sub = self.create_subscription(
+            PointCloud2, self.pointcloud_topic, self.cloud_callback, sensor_qos,
+            callback_group=self.cloud_cb_group)
         self.status_pub = self.create_publisher(String, str(self.get_parameter("status_topic").value), 10)
         self.candidates_pub = self.create_publisher(PoseArray, str(self.get_parameter("candidates_topic").value), 10)
         self.candidate_ids_pub = self.create_publisher(
@@ -494,7 +821,31 @@ class BevplaceRelocalizationNode(Node):
             self.local_tracking_status_callback,
             10,
         )
+        # 停靠纠偏的触发订阅。单独一个回调组：本节点一次尝试（torch + RANSAC + 等
+        # verifier）能占住默认互斥组十几秒，和 timer 同组的话「到站」这条边沿信号要排队到
+        # 下一次尝试结束才被处理，纠偏就白等一轮。休眠时这个订阅也必须活着（只休眠点云订阅）。
+        self.trigger_cb_group = MutuallyExclusiveCallbackGroup()
+        self.docking_correction_sub = None
+        if self.enable_docking_correction:
+            self.docking_correction_sub = self.create_subscription(
+                String,
+                self.docking_correction_status_topic,
+                self.docking_correction_callback,
+                10,
+                callback_group=self.trigger_cb_group,
+            )
         self.timer = self.create_timer(float(self.get_parameter("relocalization_period_sec").value), self.try_relocalize)
+        # 方案3 的触发定时器：0.5s 轮询 odom->lidar 累计里程。
+        # 放进 trigger_cb_group（和停靠触发订阅同组、与 try_relocalize 不同组）：
+        # try_relocalize 一次能占住默认组十几秒，放同组会被饿死。
+        self.running_correction_timer = self.create_timer(
+            0.5, self._running_correction_tick, callback_group=self.trigger_cb_group
+        )
+        # 挂起的点云帧重试定时器：50ms 一拍，把「等 odom TF 追上」的帧补进来。
+        # 放 cloud 组（这里的回调都很短），避免被 try_relocalize 的长任务饿死。
+        self.pending_odom_timer = self.create_timer(
+            0.05, self._retry_pending_odom_frames, callback_group=self.cloud_cb_group
+        )
 
         self.load_model()
         self.load_database()
@@ -507,9 +858,90 @@ class BevplaceRelocalizationNode(Node):
 
     def verifier_status_callback(self, msg: String) -> None:
         text = msg.data
+        # 回执对号入座（见 publish_candidates 里的负数哨兵）。verdict_seq 为 None = 老验证器
+        # 不带这个字段，此时完全退回老行为，不做任何过滤。
+        verdict_seq = self._verdict_attempt_seq(text)
+        if (
+            verdict_seq is not None
+            and verdict_seq != self.awaiting_verdict_seq
+            and "bevplace_verifier accept" not in text
+        ):
+            # 迟到的**非采纳**回执：属于我们已经超时放弃的那一次尝试。绝不能拿它当当前这次
+            # 尝试的结论 —— 旧实现会在这里清掉 awaiting_verifier，把「匹配失败」记到当前
+            # 尝试头上，下一次重试的时机和日志因此都是错的（run2 日志里那种错位就源于此）。
+            self.late_verdict_count += 1
+            self.publish_status(
+                f"ignored_late_verdict seq={verdict_seq} "
+                f"awaiting={self.awaiting_verdict_seq} 已丢弃（属于上一次尝试的回执）"
+                f" late_count={self.late_verdict_count} 详情=[{text}]"
+            )
+            return
+        attempt_mode = (
+            self._attempt_modes.get(verdict_seq) if verdict_seq is not None else None)
+        # accept 必须区分归属：verifier 已经把结果写进 map->odom，但停靠纠偏只认
+        # 自己发起的 full attempt。running 的迟到 accept / 旧序号 accept 不能算到当前
+        # 纠偏头上，否则会出现「yaw-only 被当成停靠成功」或「abort 后的迟到 accept 收工」。
+        seq_note = "" if verdict_seq is None else f" from_attempt={verdict_seq}"
         if "bevplace_verifier accept" in text:
+            foreign = (
+                verdict_seq is not None
+                and self.correction_active
+                and (
+                    verdict_seq != self.awaiting_verdict_seq
+                    or (attempt_mode is not None and attempt_mode != self.correction_mode)
+                )
+            )
+            if foreign:
+                self.late_verdict_count += 1
+                self.publish_status(
+                    f"ignored_foreign_accept seq={verdict_seq} mode={attempt_mode} "
+                    f"current={self.correction_mode} awaiting={self.awaiting_verdict_seq}："
+                    "不计入当前纠偏（verifier 已改 map->odom，但本次纠偏继续走自己的 full 尝试）"
+                )
+                return
             self.awaiting_verifier = False
+            if self.correction_active:
+                # 第一个样本过门后，后续样本改成「在它附近确认」(半径收紧)，见 select_retrieval。
+                self.correction_has_accept = True
+                # 中位数聚合窗口还没攒满：这次 accept 只是把一个样本记进了窗口，
+                # 发布值还会随后续样本变化。继续采样，直到 verifier 回 agg_finalized，
+                # 保证同一停靠点的最终修正值与「这次凑巧成功了几次」无关。
+                # 行进中纠偏（方案3）例外：车在走，odom 每 0.5m 就会让 verifier 的
+                # 聚合窗口按「新一次停留」重置（consistency_reset_odom_dist_m），
+                # 运动中永远攒不满共识，等定稿只会空转到超时。所以它第 1 票即收工。
+                stop_on_accept = self._corr_is_running() and self.running_correction_stop_on_accept
+                pending = "" if stop_on_accept else self._median_window_pending(text)
+                if pending:
+                    self.publish_status(
+                        f"{self._corr_label()} sampling {pending}：verifier 已采纳本次结果，"
+                        f"但中位数窗口未满，继续采下一次（停靠内取中位后才算收工）。"
+                        f"详情=[{text}]"
+                    )
+                    return
+            if self.correction_active:
+                # 纠偏成功收工。不让 _end_correction 处理：它会把
+                # localization_finished 置真并休眠，而这里下面的分支还要区分
+                # require_local_tracking_accept，各走各的收尾更清楚。
+                label = self._corr_label()
+                max_attempts = self._corr_max_attempts()
+                if self._corr_is_running():
+                    self.running_last_end_wall_sec = self.wall_now_sec()
+                self.correction_active = False
+                self.correction_mode = ""
+                self.correction_result = "accepted"
+                self.publish_status(
+                    f"{label} accept attempts={self.correction_attempts}"
+                    f"/{max_attempts}{seq_note}：verifier 已采纳，"
+                    "map->odom 按平滑曲线修正（不会硬跳）"
+                )
+                self.get_logger().info(
+                    f"correction ({label}) #{self.correction_count} accepted after "
+                    f"{self.correction_attempts} attempt(s){seq_note}"
+                )
             if self.require_local_tracking_accept and "manual_initialpose" not in text:
+                # 首次 accept 即视作已定位：后续重定位走 15m odom-local 圈（带全局兜底），
+                # 不再每次全地图全局搜索（省 CPU + 避免搜到远处的错误关键帧）。
+                self.has_localized_once = True
                 self.publish_status(
                     "BEVPlace++全局种子已通过 small_gicp，等待 poses_optimized 局部跟踪接管。"
                     f"详情=[{text}]"
@@ -534,6 +966,53 @@ class BevplaceRelocalizationNode(Node):
                 f"BEVPlace++匹配失败：第 {self.attempt_count} 次候选未通过 small_gicp，"
                 f"等待 odom 运动或静止重试周期后使用最新点云重试。详情=[{text}]"
             )
+            return
+        # 一致性门的两种回执也是「终态回执」，不是丢包：
+        #   consistency_pending  = 这轮候选 small_gicp 验证通过，但一致样本还没攒够
+        #   consistency_reject   = 攒够了但三次结果散布超限
+        # 旧实现只认 accept/reject 两个字符串，这两种都对不上 → awaiting_verifier 一直挂着，
+        # 白等满 verifier_result_timeout_sec 才发下一轮。一致性要 3 个样本，于是每次修正被拖到
+        # 60~90s（实测 verifier 2.8s 就回了 pending，之后 28s 纯等待）。
+        if self.awaiting_verifier and (
+            "bevplace_verifier consistency_pending" in text
+            or "bevplace_verifier consistency_reject" in text
+        ):
+            self.awaiting_verifier = False
+            reason = "一致性样本不足待积累" if "consistency_pending" in text else "连续结果不一致"
+            self.publish_status(
+                f"BEVPlace++第 {self.attempt_count} 次候选已通过 small_gicp（{reason}），"
+                f"立即进入下一轮采样。详情=[{text}]"
+            )
+            return
+
+    # verifier 的 accept 文本里带 agg=N/K（只在中位数聚合开启时出现）。
+    _AGG_PROGRESS_RE = re.compile(r"agg=(\d+)/(\d+)")
+    # candidate_ids 里「本次尝试只准落地旋转」的哨兵（见 running_correction_mode）。
+    # 取值 -1_000_000_00X 远离 -(attempt_seq+1) 的量级，验证器按量级区分两者；
+    # 老验证器只跳过负数（和跳过序号哨兵一样），所以新旧混跑都不受影响。
+    _YAW_ONLY_SENTINEL = -1_000_000_001
+    # 回执里带 attempt_seq=N（新验证器才有；老验证器不带 → 返回 None，退回老行为）。
+    _VERDICT_SEQ_RE = re.compile(r"attempt_seq=(\d+)")
+
+    def _verdict_attempt_seq(self, text: str) -> Optional[int]:
+        match = self._VERDICT_SEQ_RE.search(text)
+        return int(match.group(1)) if match else None
+
+    def _median_window_pending(self, text: str) -> str:
+        """中位数窗口是否还没「定稿」；返回 'agg=N/K' 表示还要继续采样，'' 表示已定稿/不适用。
+
+        以 verifier 的 agg_finalized 为准，而不是「攒满 K 个」：窗口满了但样本互相
+        分不开（agg_pending）时，verifier 还会继续滑动窗口等一致的样本，发布值仍可能变，
+        此时收工等于把不确定性留在结果里。聚合/一致性定稿关掉时文本里没有 agg=，
+        此处自动退回「首次 accept 即收工」的老行为。
+        """
+        match = self._AGG_PROGRESS_RE.search(text)
+        if match is None:
+            return ""
+        filled, window = int(match.group(1)), int(match.group(2))
+        if window <= 1 or "agg_finalized" in text:
+            return ""
+        return f"agg={filled}/{window}"
 
     def local_tracking_status_callback(self, msg: String) -> None:
         text = msg.data
@@ -571,6 +1050,301 @@ class BevplaceRelocalizationNode(Node):
         if self.enable_hibernate_after_localized:
             self._hibernate()
 
+    # ======================== 停靠点纠偏 ========================
+    def docking_correction_callback(self, msg: String) -> None:
+        """waypoint_docking 到站时发一次「停靠中 #N」，命中关键词就启动一次就地纠偏。"""
+        text = msg.data
+        for keyword in self.docking_correction_trigger_keywords:
+            if keyword and keyword in text:
+                self.start_docking_correction(text, keyword)
+                return
+
+    def start_docking_correction(self, text: str, keyword: str) -> None:
+        """停靠到站 → 只在当前 odom 推算位置周围 radius 内做一次局部定位修正。
+
+        为什么不用常驻重定位：已经定位过之后本节点会休眠（省 CPU），而停靠点恰恰是
+        最值得再校一次的时机（长时间跟踪后 map->odom 会积累几厘米到几十厘米的漂移，
+        下一段路径就带着这个偏差走）。所以这里做的是「一次性任务」而不是常驻。
+        """
+        if self.correction_active and self._corr_is_running():
+            # 行进中纠偏（方案3）正巧赶上车到站：立刻让位给停靠纠偏。
+            # 停靠纠偏要求停稳、半径更大、可多票定稿，是更强的校正，不能因为
+            # 一个后台任务正在跑就把它跳掉（否则停靠点这一枪白白流失）。
+            self._end_correction("preempted_by_docking")
+        if self.correction_active:
+            # 同一次停靠里状态话题重发、或两个停靠点挨得很近：保持第一轮的计时，不重开。
+            self.publish_status(
+                f"docking_correction already_running keyword={keyword} "
+                f"attempts={self.correction_attempts}/{self.docking_correction_max_attempts}"
+            )
+            return
+        if not self.has_localized_once:
+            # 没有过成功定位就没有可信的 map->odom，局部检索的圆心不存在；
+            # 这种情况属于冷启动，交给常驻的全局检索，别在这里凑。
+            self.publish_status(
+                f"docking_correction skip keyword={keyword}：尚未定位成功过，局部纠偏没有圆心。"
+            )
+            return
+        self.correction_active = True
+        self.correction_mode = "docking"
+        self.correction_attempts = 0
+        self.correction_saw_stop = False
+        self.correction_result = ""
+        self.correction_has_accept = False
+        self.correction_count += 1
+        self.correction_deadline_wall_sec = self.wall_now_sec() + self.docking_correction_timeout_sec
+        # 清掉上一轮尝试的基准：停车点本来就「没移动过」，不清的话
+        # moved_since_last_attempt 会一直判「没动」，纠偏永远发不出去。
+        self.last_attempt_odom_t_lidar = None
+        self.last_attempt_stamp = None
+        self.last_attempt_wall_sec = None
+        self.waiting_motion_status_count = 0
+        self.awaiting_verifier = False
+        # 作废在飞的行进中 attempt：它的回执（attempt_seq 可能是 running 的旧序号）
+        # 不能被停靠纠偏认领；停靠纠偏会发自己的 docking 序号。
+        self.awaiting_verdict_seq = 0
+        if not self.cloud_sub_active:
+            self._wakeup(reason="docking_correction")
+        else:
+            # 还醒着（例如上一轮丢失恢复没休眠）：只复位完成标志，让它继续尝试。
+            self.localization_finished = False
+        self.publish_status(
+            f"docking_correction start #{self.correction_count} keyword={keyword} "
+            f"radius={self.docking_correction_radius_m:.1f}m "
+            f"timeout={self.docking_correction_timeout_sec:.1f}s "
+            f"max_attempts={self.docking_correction_max_attempts} 详情=[{text}]"
+        )
+        self.get_logger().info(
+            f"docking correction #{self.correction_count} started by keyword='{keyword}' "
+            f"radius={self.docking_correction_radius_m:.1f}m"
+        )
+
+    # ======================== 方案3：行进中周期纠偏 ========================
+    def _running_correction_tick(self) -> None:
+        """每 0.5s 看一眼：定位过、车在走、跑够了里程，就发起一轮行进中纠偏。
+
+        为什么用 TF 轮询而不是在点云回调里累计里程：定位成功后点云订阅是销毁的
+        （_hibernate），休眠期根本没有点云回调。odom->lidar 的 TF 一直由
+        fastlio_odom_to_base_node 以 10Hz 发布，轮询它最省事、也最准。
+        """
+        if (
+            not self.enable_running_correction
+            or self.running_correction_mode == "disabled"
+        ):
+            return
+        # 进程被拉起后的恢复：0.5s 一拍就判断一次，比全局重定位的 relocalization_period_sec
+        # 快得多；锚点还在就跳过全局检索，紧接着按行进中纠偏继续做局部修正。
+        if not self.has_localized_once:
+            self._adopt_existing_map_odom()
+            return
+        if self.correction_active:
+            return
+        try:
+            tf_msg = self.tf_buffer.lookup_transform(
+                self.odom_frame,
+                self.lidar_frame,
+                Time(),
+                timeout=Duration(nanoseconds=20_000_000),
+            )
+        except TransformException:
+            return
+        odom_t_lidar = transform_from_tf(tf_msg)
+        xy = odom_t_lidar[:2, 3].copy()
+        if self._running_odom_xy is None:
+            self._running_odom_xy = xy
+            return
+        # 单次跳变保护：TF 抖动/重启会产生几百米假位移，别把它算成里程。
+        step = float(np.linalg.norm(xy - self._running_odom_xy))
+        self._running_odom_xy = xy
+        if step > 2.0:
+            return
+        self._running_distance_since_correction += step
+        if self._running_distance_since_correction < self.running_correction_distance_m:
+            return
+        now_wall = self.wall_now_sec()
+        if now_wall - self.running_last_end_wall_sec < self.running_correction_min_interval_sec:
+            return
+        self._running_distance_since_correction = 0.0
+        self.start_running_correction(now_wall)
+
+    def start_running_correction(self, now_wall: float) -> None:
+        """发起一轮「行进中纠偏」：动作和停靠纠偏一样，但不要求停稳、不走全局检索。"""
+        if self.correction_active:
+            return
+        if not self.has_localized_once:
+            return
+        if self.running_correction_mode == "disabled":
+            return
+        self.correction_active = True
+        self.correction_mode = "running"
+        self.correction_attempts = 0
+        self.correction_saw_stop = False
+        self.correction_result = ""
+        self.correction_has_accept = False
+        self.correction_count += 1
+        self.running_correction_count += 1
+        self.correction_deadline_wall_sec = now_wall + self.running_correction_timeout_sec
+        # 清掉上一次尝试的基准：车在走，moved_since_last_attempt 会立刻为真，
+        # 但清掉更稳（避免上一轮残留时间戳把 retry_period 计算带偏）。
+        self.last_attempt_odom_t_lidar = None
+        self.last_attempt_stamp = None
+        self.last_attempt_wall_sec = None
+        self.waiting_motion_status_count = 0
+        self._skip_moving_log_count = 0
+        self.awaiting_verifier = False
+        # 必须重新唤醒：定位成功后点云订阅是销毁的（休眠省 CPU）。
+        if not self.cloud_sub_active:
+            self._wakeup(reason="running_correction")
+        else:
+            self.localization_finished = False
+        self.publish_status(
+            f"running_correction start #{self.running_correction_count} "
+            f"radius={self.running_correction_radius_m:.1f}m "
+            f"timeout={self.running_correction_timeout_sec:.1f}s "
+            f"max_attempts={self.running_correction_max_attempts} "
+            f"travel={self.running_correction_distance_m:.1f}m "
+            f"mode={self.running_correction_mode}"
+        )
+        self.get_logger().info(
+            f"running correction #{self.running_correction_count} started while driving "
+            f"radius={self.running_correction_radius_m:.1f}m"
+        )
+
+    # ---- 纠偏参数的按模式取值（"" 之外只有 docking / running 两种）----
+    def _corr_is_running(self) -> bool:
+        return self.correction_mode == "running"
+
+    def _corr_label(self) -> str:
+        return "running_correction" if self._corr_is_running() else "docking_correction"
+
+    def _corr_radius_m(self) -> float:
+        return (
+            self.running_correction_radius_m if self._corr_is_running()
+            else self.docking_correction_radius_m
+        )
+
+    def _corr_refine_radius_m(self) -> float:
+        return (
+            self.running_correction_refine_radius_m if self._corr_is_running()
+            else self.docking_correction_refine_radius_m
+        )
+
+    def _corr_retry_period_sec(self) -> float:
+        return (
+            self.running_correction_retry_period_sec if self._corr_is_running()
+            else self.docking_correction_retry_period_sec
+        )
+
+    def _corr_max_attempts(self) -> int:
+        return (
+            self.running_correction_max_attempts if self._corr_is_running()
+            else self.docking_correction_max_attempts
+        )
+
+    def _corr_require_stationary(self) -> bool:
+        return (
+            self.running_correction_require_stationary if self._corr_is_running()
+            else self.docking_correction_require_stationary
+        )
+
+    def _corr_fallback_to_global(self) -> bool:
+        return (
+            self.running_correction_fallback_to_global if self._corr_is_running()
+            else self.docking_correction_fallback_to_global
+        )
+
+    def _check_correction_deadline(self) -> None:
+        """纠偏时限/成功/车辆又开走三种收工条件。"""
+        if not self.correction_active:
+            return
+        # 「真的停稳过」必须由真实静止帧确认：_wakeup() 会把 _is_stopped 预置成 True，
+        # 光看它会在「到站判定先于完全停稳」时误判，把还没溜完的纠偏当场掐掉。
+        if self._is_stopped and self._consecutive_static_frames >= self.motion_stop_confirm_frames:
+            self.correction_saw_stop = True
+        elif self.correction_saw_stop and self._corr_require_stationary():
+            # 停稳过又动了 = 停靠时段结束（或操作员接管），此时再攒不出干净静止帧，
+            # 与其挂着每 4s 空转一次 torch+RANSAC，不如收工。
+            # 方案3（running）本来就要求「车在走」，这条绝对不能用。
+            self._end_correction("abort_moving")
+            return
+        if self.wall_now_sec() >= self.correction_deadline_wall_sec:
+            self._end_correction("timeout")
+
+    def _end_correction(self, reason: str) -> None:
+        """结束一次纠偏（停靠或行进中）；除 accepted 外都不动 map->odom（由 verifier 决定）。"""
+        if not self.correction_active:
+            return
+        label = self._corr_label()
+        max_attempts = self._corr_max_attempts()
+        self.correction_active = False
+        self.correction_mode = ""
+        self.correction_result = reason
+        self.awaiting_verifier = False
+        if label == "running_correction":
+            self.running_last_end_wall_sec = self.wall_now_sec()
+        self.publish_status(
+            f"{label} end reason={reason} attempts={self.correction_attempts}"
+            f"/{max_attempts}"
+        )
+        self.get_logger().info(
+            f"correction ({label}) #{self.correction_count} ended: reason={reason} "
+            f"attempts={self.correction_attempts}"
+        )
+        # 收工后重新休眠：挂着点云订阅会让它按静止重试周期空转，白烧 CPU
+        # （yaml 里记过一次这种 200% CPU 把 Jetson 压到换页的事故）。
+        if self.enable_hibernate_after_localized and self.has_localized_once:
+            self.localization_finished = True
+            self._hibernate()
+
+    def wall_now_sec(self) -> float:
+        """当前墙上时钟（秒）。重试/看门狗一律基于它，不依赖点云 stamp。"""
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def cloud_stall_age_sec(self) -> float:
+        """距最后一次成功累积点云帧过去了多少秒（墙上时钟）。"""
+        return max(0.0, self.wall_now_sec() - self.last_frame_wall_sec)
+
+    def _existing_map_odom_published(self) -> bool:
+        """map->odom 现在是否有人在发布（= 验证器还拿着锚点，定位没丢）。
+
+        用它区分两种启动：整机冷启动（还没人锚定，必须全局检索）和进程被拉起
+        （锚点还在，直接恢复局部修正即可）。publish_localization_seed 打开时验证器
+        交出控制权后就不再发这个 TF，此时只能走全局检索 —— 属于预期行为。
+        """
+        try:
+            self.tf_buffer.lookup_transform(
+                self.map_frame, self.odom_frame, Time(), timeout=Duration(seconds=0.05)
+            )
+            return True
+        except TransformException:
+            return False
+
+    def _adopt_existing_map_odom(self) -> bool:
+        """重启恢复：锚点还在就直接按「已定位」接上，不再做全局检索。返回是否采纳。
+
+        由行进中纠偏的 0.5s tick 每拍尝试（首个 tick 就能采纳，比全局重定位的
+        5s 周期快），try_relocalize 里也留一处兜底。
+        """
+        if self.has_localized_once or not self.resume_from_existing_map_odom:
+            return False
+        if not self._existing_map_odom_published():
+            return False
+        self.has_localized_once = True
+        self.localization_finished = True
+        # 重启后立刻来一次局部修正，而不是等车再跑 12m。
+        self._running_distance_since_correction = self.running_correction_distance_m
+        self.publish_status(
+            "检测到 map->odom 仍在发布（验证器锚点还在）：跳过全局重定位，"
+            "按已定位恢复，随即做一次局部检索/姿态修正"
+        )
+        self.get_logger().info(
+            "resume_from_existing_map_odom: adopt existing map->odom, "
+            "skip global relocalization"
+        )
+        if self.enable_hibernate_after_localized:
+            self._hibernate()
+        return True
+
     def moved_since_last_attempt(self, odom_t_lidar: np.ndarray) -> Tuple[bool, float, float]:
         if self.last_attempt_odom_t_lidar is None:
             return True, float("inf"), float("inf")
@@ -580,6 +1354,48 @@ class BevplaceRelocalizationNode(Node):
         moved = translation >= self.retry_translation_m or yaw_deg >= self.retry_yaw_deg
         return moved, translation, yaw_deg
 
+    def _update_motion_state(self, stamp: Time, odom_t_lidar: np.ndarray) -> None:
+        """根据相邻帧 odom->lidar 变换差估算速度，检测「移动→停止」跳变并清空运动期子图。
+
+        原始点云不做去畸变，运动期每帧都糊、且用漂移 odom 摆位，拼出的子图会把 BEVPlace
+        匹配带偏。停止后清空这些污染帧，只用干净静止帧重建，避免等 8s 滑动窗口自然刷新。
+        """
+        linear_vel = float("inf")
+        angular_vel = float("inf")
+        if self._prev_frame_odom_t_lidar is not None and self._prev_frame_stamp is not None:
+            dt = (stamp.nanoseconds - self._prev_frame_stamp.nanoseconds) / 1e9
+            if dt > 1e-6:
+                delta = np.linalg.inv(self._prev_frame_odom_t_lidar) @ odom_t_lidar
+                linear_vel = float(np.linalg.norm(delta[:2, 3])) / dt
+                angular_vel = abs(yaw_from_transform(delta)) / dt
+        self._prev_frame_odom_t_lidar = odom_t_lidar
+        self._prev_frame_stamp = stamp
+
+        is_static = (
+            linear_vel < self.motion_stop_linear_threshold
+            and angular_vel < self.motion_stop_angular_threshold
+        )
+        if is_static:
+            self._consecutive_static_frames += 1
+            self._consecutive_moving_frames = 0
+        else:
+            self._consecutive_moving_frames += 1
+            self._consecutive_static_frames = 0
+
+        if self._is_stopped and self._consecutive_moving_frames >= self.motion_stop_confirm_frames:
+            self._is_stopped = False
+        elif not self._is_stopped and self._consecutive_static_frames >= self.motion_stop_confirm_frames:
+            self._is_stopped = True
+            with self._frames_lock:
+                self.frames.clear()
+            self.last_attempt_odom_t_lidar = None
+            self.last_attempt_stamp = None
+            self.last_attempt_wall_sec = None
+            self.awaiting_verifier = False
+            self.publish_status(
+                "motion_stop_detected：已清空运动期污染子图，等待静止帧重建后立即重定位"
+            )
+
     def resolve_path(self, value: str, base: Optional[Path] = None) -> Path:
         path = Path(str(value))
         if path.is_absolute():
@@ -587,41 +1403,91 @@ class BevplaceRelocalizationNode(Node):
         return (base if base is not None else self.session_dir) / path
 
     def _hibernate(self) -> None:
-        """定位成功后销毁点云订阅，停止消耗 CPU 做无用的点云累积。"""
+        """定位成功后停止处理点云，省掉 TF 查询 / 子图累积 / torch 的 CPU。
+
+        注意：**不再销毁订阅**。executor_threads>1 用的是 MultiThreadedExecutor，
+        在一个回调里 destroy_subscription，另一条线程可能正卡在
+        executors._take_subscription 的 `with sub.handle` 里 → rclpy 抛
+        InvalidHandle("cannot use Destroyable because destruction was requested")，
+        这个异常会从 executor.spin() 冲出来直接结束整个进程。2026-11-13 16:31:21 实测
+        就是这样崩的（/tmp/bevplace_relocalization_crash.log），之后 13 分钟没有任何纠偏。
+        改成只置标志：DDS 仍在收包，但 cloud_callback 第一行就早退，重活全部跳过。
+        """
         if not self.cloud_sub_active:
             return
-        self.destroy_subscription(self.cloud_sub)
         self.cloud_sub_active = False
-        self.frames.clear()
+        with self._pending_odom_lock:
+            self.pending_odom_frames.clear()
+        with self._frames_lock:
+            self.frames.clear()
         self.publish_status(
-            "BEVPlace++ 已休眠：定位成功，点云订阅已关闭，等待局部跟踪丢失后自动唤醒。"
+            "BEVPlace++ 已休眠：点云处理已暂停（订阅保留），等待局部跟踪丢失后自动唤醒。"
         )
-        self.get_logger().info("BEVPlace++ hibernated: cloud subscription destroyed")
+        self.get_logger().info("BEVPlace++ hibernated: cloud processing stopped (subscription kept)")
 
-    def _wakeup(self) -> None:
-        """局部跟踪丢失时重新创建点云订阅，开始新一轮全局搜索。"""
+    def _wakeup(self, reason: str = "local_tracking_lost") -> None:
+        """重新创建点云订阅开始新一轮尝试。
+
+        reason=local_tracking_lost：局部跟踪丢失，重新全局搜索；
+        reason=docking_correction：停靠点纠偏，随后只做 odom 附近的局部检索。
+        """
         if self.cloud_sub_active:
             return
-        sensor_qos = QoSProfile(
-            reliability=QoSReliabilityPolicy.BEST_EFFORT,
-            history=QoSHistoryPolicy.KEEP_LAST,
-            depth=5,
-        )
-        self.cloud_sub = self.create_subscription(
-            PointCloud2, self.pointcloud_topic, self.cloud_callback, sensor_qos)
+        # 休眠只暂停处理、保留订阅（见 _hibernate），所以这里通常已经有订阅了，
+        # 只有订阅真的不存在时才新建 —— 避免同一话题上挂两条订阅重复收包。
+        if self.cloud_sub is None:
+            sensor_qos = QoSProfile(
+                reliability=QoSReliabilityPolicy.BEST_EFFORT,
+                history=QoSHistoryPolicy.KEEP_LAST,
+                depth=5,
+            )
+            self.cloud_sub = self.create_subscription(
+                PointCloud2, self.pointcloud_topic, self.cloud_callback, sensor_qos,
+                callback_group=self.cloud_cb_group)
         self.cloud_sub_active = True
+        with self._pending_odom_lock:
+            self.pending_odom_frames.clear()
         self.localization_finished = False
         self.awaiting_verifier = False
         self.last_attempt_odom_t_lidar = None
         self.last_attempt_stamp = None
+        self.last_attempt_wall_sec = None
         self.attempt_count = 0
         self.waiting_motion_status_count = 0
         self.latest_tf_fallback_count = 0
-        self.frames.clear()
-        self.publish_status(
-            "BEVPlace++ 已唤醒：检测到局部跟踪丢失，重新开始全局搜索。"
-        )
-        self.get_logger().info("BEVPlace++ woken up: re-subscribed to point cloud for global search")
+        # 唤醒后重新计时：断流看门狗以「订阅重建时刻」为基准，避免把休眠期算成断流。
+        self.last_frame_wall_sec = self.wall_now_sec()
+        self.cloud_stall_status_count = 0
+        with self._frames_lock:
+            self.frames.clear()
+        self._prev_frame_odom_t_lidar = None
+        self._prev_frame_stamp = None
+        self._is_stopped = True
+        self._consecutive_static_frames = 0
+        self._consecutive_moving_frames = 0
+        if reason == "docking_correction":
+            self.publish_status(
+                "BEVPlace++ 已唤醒（停靠点纠偏）：重新订阅点云，等待停稳后做 "
+                f"{self.docking_correction_radius_m:.1f}m 内局部检索。"
+            )
+            self.get_logger().info(
+                "BEVPlace++ woken up for docking correction: re-subscribed to point cloud"
+            )
+        elif reason == "running_correction":
+            self.publish_status(
+                "BEVPlace++ 已唤醒（行进中纠偏，方案3）：重新订阅点云，用行进期子图做 "
+                f"{self.running_correction_radius_m:.1f}m 内局部检索。"
+            )
+            self.get_logger().info(
+                "BEVPlace++ woken up for running correction: re-subscribed to point cloud"
+            )
+        else:
+            self.publish_status(
+                "BEVPlace++ 已唤醒：检测到局部跟踪丢失，重新开始全局搜索。"
+            )
+            self.get_logger().info(
+                "BEVPlace++ woken up: re-subscribed to point cloud for global search"
+            )
 
     def load_model(self) -> None:
         try:
@@ -663,6 +1529,7 @@ class BevplaceRelocalizationNode(Node):
         descriptors = normalize_descriptors(data[desc_key])
         ids = data["ids"].astype(np.int32) if "ids" in data.files else None
         local_feats = data["local_feats"].astype(np.float32) if "local_feats" in data.files else None
+        data.close()
 
         descriptor_by_id: Dict[int, np.ndarray] = {}
         local_feat_by_id: Dict[int, np.ndarray] = {}
@@ -714,54 +1581,162 @@ class BevplaceRelocalizationNode(Node):
             )
         if not self.database:
             raise RuntimeError("没有可用的 BEVPlace++ database entry")
+        # 数据库静态不变，描述子矩阵预计算一次；top_k 不再每轮重排全库（省去每轮 ~78MB 分配）。
+        self.db_desc = np.stack([entry.descriptor for entry in self.database], axis=0)
+        # 每个描述子的模平方，top_k 展开式距离要用（见 top_k 里的注释）。只多 10KB。
+        self.db_desc_sq = np.einsum("ij,ij->i", self.db_desc, self.db_desc)
 
     def cloud_callback(self, msg: PointCloud2) -> None:
+        # 休眠期订阅仍然保留（销毁它会和 executor 取数据竞争，见 _hibernate），
+        # 靠这里第一行早退把处理代价降到一次函数调用。
+        if not self.cloud_sub_active:
+            return
         stamp = Time.from_msg(msg.header.stamp)
         frame_id = msg.header.frame_id or self.lidar_frame
+        tf_msg = self._lookup_odom_tf(frame_id, stamp)
+        if tf_msg is not None:
+            self.exact_tf_lookup_count += 1
+            self._accumulate_cloud(msg, stamp, tf_msg)
+            return
+        # 按 stamp 还查不到（FAST-LIO 发布 odom 比点云晚约 0.3s）：先挂起，
+        # 等 odom TF 追上再用 —— 绝不用「最新 TF」凑时刻（那会把 map->odom 按 v×Δt 配歪）。
+        if self.odom_tf_wait_sec > 0.0:
+            deadline = self.wall_now_sec() + self.odom_tf_wait_sec
+            with self._pending_odom_lock:
+                self.pending_odom_frames.append([deadline, msg])
+                while len(self.pending_odom_frames) > 30:
+                    self.pending_odom_frames.pop(0)
+                    self.odom_tf_dropped_count += 1
+            self.odom_tf_deferred_count += 1
+            if self.odom_tf_deferred_count == 1 or self.odom_tf_deferred_count % 100 == 0:
+                self.publish_status(
+                    "odom_tf_deferred 点云按 stamp 还没查到 odom TF，先挂起最多 "
+                    f"{self.odom_tf_wait_sec:.2f}s 等 FAST-LIO 追上"
+                    f"（精确/挂起/回退/丢弃={self.exact_tf_lookup_count}/"
+                    f"{self.odom_tf_deferred_count}/{self.latest_tf_fallback_count}/"
+                    f"{self.odom_tf_dropped_count}）"
+                )
+            return
+        self._fallback_latest_tf_or_drop(msg, frame_id, stamp, "未挂起等待（odom_tf_wait_sec=0）")
+
+    def _lookup_odom_tf(self, frame_id: str, stamp: Time):
+        """按 stamp 精确查 odom->lidar；查不到返回 None（不抛异常）。"""
         try:
-            tf_msg = self.tf_buffer.lookup_transform(
+            return self.tf_buffer.lookup_transform(
                 self.odom_frame,
                 frame_id,
                 stamp,
-                timeout=Duration(nanoseconds=50_000_000),
+                timeout=Duration(nanoseconds=20_000_000),
             )
-        except TransformException as exc:
-            if not self.use_latest_tf_on_extrapolation:
-                self.publish_status(f"等待点云TF {self.odom_frame}->{frame_id}：{exc}")
-                return
-            try:
-                # FAST-LIO 点云通常比 odom TF 快约数毫秒；回退到最新 TF，避免所有点云被丢弃。
-                tf_msg = self.tf_buffer.lookup_transform(
-                    self.odom_frame,
-                    frame_id,
-                    Time(),
-                    timeout=Duration(nanoseconds=50_000_000),
-                )
-                self.latest_tf_fallback_count += 1
-                if self.latest_tf_fallback_count == 1 or self.latest_tf_fallback_count % 100 == 0:
-                    self.publish_status(
-                        "点云时间略超前于 odom TF，已自动使用最新 TF；"
-                        f"累计回退 {self.latest_tf_fallback_count} 帧。"
-                    )
-            except TransformException as latest_exc:
-                self.publish_status(f"等待最新点云TF {self.odom_frame}->{frame_id}：{latest_exc}")
-                return
+        except TransformException:
+            return None
+
+    def _retry_pending_odom_frames(self) -> None:
+        """把「等 odom TF 追上」的帧补进子图；超时的按策略回退或丢弃。"""
+        if not self.pending_odom_frames or not self.cloud_sub_active:
+            return
+        with self._pending_odom_lock:
+            pending, self.pending_odom_frames = self.pending_odom_frames, []
+        now = self.wall_now_sec()
+        keep = []
+        for deadline, msg in pending:
+            stamp = Time.from_msg(msg.header.stamp)
+            frame_id = msg.header.frame_id or self.lidar_frame
+            tf_msg = self._lookup_odom_tf(frame_id, stamp)
+            if tf_msg is not None:
+                self.exact_tf_lookup_count += 1
+                self._accumulate_cloud(msg, stamp, tf_msg)
+            elif now <= deadline:
+                keep.append([deadline, msg])
+            else:
+                self._fallback_latest_tf_or_drop(msg, frame_id, stamp, "等待 odom TF 超时")
+        if keep:
+            with self._pending_odom_lock:
+                self.pending_odom_frames = keep + self.pending_odom_frames
+
+    def _fallback_latest_tf_or_drop(self, msg: PointCloud2, frame_id: str, stamp: Time,
+                                    why: str) -> None:
+        if not self.use_latest_tf_on_extrapolation:
+            self.odom_tf_dropped_count += 1
+            self.publish_status(
+                f"{why}：点云 {self.odom_frame}->{frame_id} 的 TF 查不到，丢帧"
+                f"（精确/挂起/回退/丢弃={self.exact_tf_lookup_count}/"
+                f"{self.odom_tf_deferred_count}/{self.latest_tf_fallback_count}/"
+                f"{self.odom_tf_dropped_count}）"
+            )
+            return
+        # 回退到「缓冲里最新的 TF」是最后手段：它配的**不是**这一帧对应的时刻，
+        # 于是 map->odom 会被按「速度 × 错位时间」固化偏差。正常不该走到这里。
+        tf_msg = self._lookup_odom_tf(frame_id, Time())
+        if tf_msg is None:
+            self.odom_tf_dropped_count += 1
+            self.publish_status(f"{why}：最新 TF 也查不到 {self.odom_frame}->{frame_id}，丢帧")
+            return
+        self.latest_tf_fallback_count += 1
+        if self.latest_tf_fallback_count == 1 or self.latest_tf_fallback_count % 20 == 0:
+            self.publish_status(
+                "warn 点云按 stamp 查不到 odom TF，已回退用最新 TF（时刻错位，精度不可保证）："
+                f"{why}；精确/挂起/回退/丢弃={self.exact_tf_lookup_count}/"
+                f"{self.odom_tf_deferred_count}/{self.latest_tf_fallback_count}/"
+                f"{self.odom_tf_dropped_count}"
+            )
+        self._accumulate_cloud(msg, stamp, tf_msg)
+
+    def _accumulate_cloud(self, msg: PointCloud2, stamp: Time, tf_msg) -> None:
+        """把一帧按给定的 odom 位姿累积进子图（帧/odom 已配对好）。"""
+        if not self.cloud_sub_active:
+            return
         points_lidar = pointcloud2_xyz(msg)
         if points_lidar.shape[0] == 0:
             return
         odom_t_lidar = transform_from_tf(tf_msg)
         points_odom = transform_points(odom_t_lidar, points_lidar)
-        self.frames.append(FrameRecord(stamp, odom_t_lidar, points_odom.astype(np.float32, copy=False)))
-        while len(self.frames) > self.max_accumulated_frames:
-            self.frames.popleft()
+        # 断流看门狗：只要成功累积一帧就打点，并用墙上时钟判活（点云 stamp 不可靠）。
+        arrival_wall_sec = self.wall_now_sec()
+        self.last_frame_wall_sec = arrival_wall_sec
+        self.cloud_stall_status_count = 0
+        self.cloud_received_once = True
+        with self._frames_lock:
+            self.frames.append(FrameRecord(
+                stamp, odom_t_lidar, points_odom.astype(np.float32, copy=False), arrival_wall_sec))
+            while len(self.frames) > self.max_accumulated_frames:
+                self.frames.popleft()
+
+        if self.enable_motion_stop_submap_reset:
+            self._update_motion_state(stamp, odom_t_lidar)
 
     def build_current_local_bev(self) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Time]]:
-        if len(self.frames) < self.min_accumulated_frames:
-            self.publish_status(f"waiting_local_submap frames={len(self.frames)}")
+        # 取一次快照再干活：点云回调和本函数现在跑在不同线程上，直接用 self.frames 的话，
+        # 建图期间它可能被 cloud_callback 追加/裁剪、或被「移动→停止」清空（IndexError）。
+        with self._frames_lock:
+            frames = list(self.frames)
+        if len(frames) < self.min_accumulated_frames:
+            self.publish_status(f"waiting_local_submap frames={len(frames)}")
             return None
-        latest = self.frames[-1]
+        now_wall = self.wall_now_sec()
+        latest = frames[-1]
+        # 内容年龄闸门：最新帧都太旧说明本节点积压了（torch 推理/RANSAC 把回调队列压住），
+        # 此时子图描述的是「几秒前的位置」，配出来的位姿不能当锚点用。宁可不定位。
+        if self.enable_submap_age_guard and latest.arrival_wall_sec > 0.0:
+            latest_age = now_wall - latest.arrival_wall_sec
+            if latest_age > self.max_frame_age_sec:
+                self.stale_submap_status_count += 1
+                if self.stale_submap_status_count % 5 == 1:
+                    self.publish_status(
+                        f"skip_stale_submap：最新点云帧已 {latest_age:.1f}s 旧"
+                        f"（上限 {self.max_frame_age_sec:.1f}s，frames={len(frames)}），"
+                        "本节点积压/点云断流时不拿旧子图去配位姿，避免把 map->odom 锚点带偏。"
+                    )
+                return None
         cutoff = latest.stamp.nanoseconds - int(self.local_submap_duration_sec * 1e9)
-        selected = [frame for frame in self.frames if frame.stamp.nanoseconds >= cutoff]
+        selected = [frame for frame in frames if frame.stamp.nanoseconds >= cutoff]
+        if self.enable_submap_age_guard:
+            # 同时剔除「虽然还在时间窗内、但内容已经很旧」的帧（积压后 stamp 与墙钟脱节）。
+            selected = [
+                frame for frame in selected
+                if frame.arrival_wall_sec <= 0.0
+                or (now_wall - frame.arrival_wall_sec) <= self.max_frame_age_sec
+            ]
         if len(selected) < self.min_accumulated_frames:
             self.publish_status(f"waiting_local_submap recent_frames={len(selected)}")
             return None
@@ -793,20 +1768,58 @@ class BevplaceRelocalizationNode(Node):
             _, local_feat, global_desc = self.model(tensor)
         desc = global_desc.detach().cpu().numpy().astype(np.float32)
         local = local_feat.detach().cpu().numpy()[0].astype(np.float32)
+        # 显式释放 CUDA 张量，避免依赖引用计数延迟回收。
+        del tensor, local_feat, global_desc
+        # Jetson 是 CPU/GPU 统一内存：PyTorch 的 CUDA caching allocator 只把空闲块标记为空闲、
+        # 不还给系统，RSS 高水位会一路抬高最终触发 OOM。推理本就有 .cpu() 同步点，这里
+        # 每次释放一次缓存，代价可忽略；若担心吞吐可改为每 N 次释放一次。
+        self.torch.cuda.empty_cache()
         return normalize_descriptors(desc)[0], local
 
     def ensure_entry_local_feat(self, entry: DatabaseEntry) -> np.ndarray:
-        if entry.local_feat is None:
-            _, entry.local_feat = self.infer_features(entry.image)
-        return entry.local_feat
+        # npz 预存了 local_feat 就直接复用。
+        if entry.local_feat is not None:
+            return entry.local_feat
+        # 现场推理 + **有界** LRU 缓存。为什么必须有界：每个 local_feat 是 (1,128,201,201)
+        # float32 ≈ 20.7MB，132 个关键帧全缓存要 2.7GB —— 这台 Jetson 是 CPU/GPU 统一内存，
+        # 那正是当初「不写回 entry」要躲的 OOM。但有界缓存是安全的：真正反复命中的只有排名靠前的
+        # 那几个关键帧（现场实测每轮都是同一个 candidate_id=8 胜出），保留最近 N 个就够。
+        # 收益：省掉每轮每候选一次 CUDA 前向（实测 0.090s/次 × 最多 top_k 次）+ 一次 empty_cache。
+        key = int(entry.keyframe_id)
+        if self.local_feat_cache_size > 0:
+            with self.local_feat_cache_lock:
+                cached = self.local_feat_cache.get(key)
+                if cached is not None:
+                    self.local_feat_cache.move_to_end(key)
+                    self.local_feat_cache_hits += 1
+                    return cached
+        _, local_feat = self.infer_features(entry.image)
+        if self.local_feat_cache_size > 0:
+            with self.local_feat_cache_lock:
+                self.local_feat_cache[key] = local_feat
+                self.local_feat_cache_misses += 1
+                while len(self.local_feat_cache) > self.local_feat_cache_size:
+                    # last=False → 淘汰最久未用的那个（LRU）。
+                    self.local_feat_cache.popitem(last=False)
+        return local_feat
 
     def top_k(
         self,
         descriptor: np.ndarray,
         allowed_indices: Optional[np.ndarray] = None,
     ) -> List[Tuple[DatabaseEntry, float]]:
-        db_desc = np.stack([entry.descriptor for entry in self.database], axis=0)
-        distances = np.sum((db_desc - descriptor.reshape(1, -1)) ** 2, axis=1)
+        db_desc = self.db_desc
+        # 距离用 |a|² - 2a·b + |b|² 展开成一次 sgemv，而不是 (db - q)**2：后者要现建一个
+        # (关键帧数, 描述子维) 的临时矩阵——本 session 2585×8192 float32 = 81MB，**2 又是一份，
+        # 峰值 +162MB（实测 RSS 1683→1855 的跳变就是它），而且它落在大对象的 malloc 上，
+        # 峰值会留在进程高水位里。展开式只产生一个 len(关键帧数) 的向量，结果与平方距离等价。
+        # db_desc_sq 在 load_database 里算好；这里兜底处理老代码/单测里没有它的情形。
+        db_sq = getattr(self, "db_desc_sq", None)
+        if db_sq is None or db_sq.shape[0] != db_desc.shape[0]:
+            db_sq = self.db_desc_sq = np.einsum("ij,ij->i", db_desc, db_desc)
+        query = np.ascontiguousarray(descriptor.reshape(-1), dtype=np.float32)
+        distances = db_sq - 2.0 * (db_desc @ query) + float(query @ query)
+        np.maximum(distances, 0.0, out=distances)  # 抵消浮点抵消产生的 -1e-7
         if allowed_indices is not None:
             allowed = np.asarray(allowed_indices, dtype=np.int64)
             if allowed.size == 0:
@@ -838,25 +1851,51 @@ class BevplaceRelocalizationNode(Node):
         return map_t_odom @ odom_t_lidar
 
     def select_retrieval(
-        self, descriptor: np.ndarray, odom_t_lidar: np.ndarray
+        self,
+        descriptor: np.ndarray,
+        odom_t_lidar: np.ndarray,
+        correction_mode: bool = False,
     ) -> Tuple[str, List[Tuple[DatabaseEntry, float]]]:
-        """选择检索范围：定位成功后的重定位用里程计实时位姿限定附近关键帧，否则全局检索。"""
-        if self.enable_odom_local_search and self.has_localized_once:
+        """选择检索范围：定位成功后的重定位用里程计实时位姿限定附近关键帧，否则全局检索。
+
+        correction_mode=True（停靠点纠偏）时强制走局部检索，半径换成
+        docking_correction_radius_m，且**不看 has_localized_once**：纠偏的圆心是
+        「当前 map->odom × 当前 odom 位姿」，只要 TF 在就成立。
+        """
+        local_mode = correction_mode or (self.enable_odom_local_search and self.has_localized_once)
+        if local_mode:
+            radius = self._corr_radius_m() if correction_mode else self.local_search_radius_m
+            refine_radius = self._corr_refine_radius_m()
+            if correction_mode and self.correction_has_accept and refine_radius > 0.0:
+                # 本次纠偏已有一个样本过门：后续只在前一结果附近确认，不再重新赌一个地点。
+                radius = min(radius, refine_radius)
+            fallback_to_global = (
+                self._corr_fallback_to_global()
+                if correction_mode
+                else self.local_search_fallback_to_global
+            )
             map_t_lidar = self.estimate_current_map_position(odom_t_lidar)
             if map_t_lidar is not None:
-                nearby = self.nearby_keyframe_indices(map_t_lidar, self.local_search_radius_m)
+                nearby = self.nearby_keyframe_indices(map_t_lidar, radius)
                 if nearby.size > 0:
                     self.publish_status(
-                        f"odom_local_search nearby={nearby.size} radius={self.local_search_radius_m:.1f}m"
+                        f"odom_local_search nearby={nearby.size} radius={radius:.1f}m "
+                        f"center={map_t_lidar[0, 3]:.2f},{map_t_lidar[1, 3]:.2f}"
+                        f"{' correction=true' if correction_mode else ''}"
                     )
                     return "local", self.top_k(descriptor, allowed_indices=nearby)
                 self.publish_status(
-                    f"odom_local_search empty nearby=0 radius={self.local_search_radius_m:.1f}m "
-                    f"fallback_to_global={self.local_search_fallback_to_global}"
+                    f"odom_local_search empty nearby=0 radius={radius:.1f}m "
+                    f"fallback_to_global={fallback_to_global}"
+                    f"{' correction=true' if correction_mode else ''}"
                 )
-                if not self.local_search_fallback_to_global:
+                if not fallback_to_global:
                     return "local", []
             else:
+                if correction_mode:
+                    # 纠偏必须是「就地小修」，没有 map->odom 就没有圆心，宁可放弃。
+                    self.publish_status(f"{self._corr_label()} abort_no_map_to_odom：TF 不可用")
+                    return "local", []
                 self.publish_status("odom_local_search map->odom 不可用，改用全局检索。")
         return "global", self.top_k(descriptor)
 
@@ -974,11 +2013,53 @@ class BevplaceRelocalizationNode(Node):
     def try_relocalize(self) -> None:
         if self.localization_finished or not self.cloud_sub_active:
             return
-        built = self.build_current_local_bev()
-        if built is None:
+        # 进程被拉起后的恢复：锚点还在就直接接上（主路径是 0.5s 的行进纠偏 tick，
+        # 这里只是兜底 —— 例如行进纠偏被关掉、或 tick 那拍 TF 还没到位）。
+        if self._adopt_existing_map_odom():
             return
-        query_image, registration_points, odom_t_lidar, stamp = built
-
+        # 停靠点纠偏的三种收工条件（超时/成功/车又开走）在每轮开头判一次。
+        self._check_correction_deadline()
+        if self.localization_finished or not self.cloud_sub_active:
+            return
+        # 点云断流看门狗：没有新点云时「静止重试」只是空转，必须显式报错而不是静默等待。
+        # 典型场景：雷达驱动被 OOM 杀掉后 /rslidar_points 停发，子图帧数冻结，旧实现会永远
+        # 打印 stationary_wait=0.0s 且不再做任何 BEVPlace 尝试，从日志上看像节点卡死。
+        # 等 verifier 结果时不打断（那条路径有自己的超时兜底，见 verifier_result_timeout_sec）。
+        cloud_age_sec = self.cloud_stall_age_sec()
+        # cloud_received_once：首帧还没到时不算断流。驱动要 8~10s 才开好 socket，
+        # 这段时间本就该等，不该报「无法继续全局重定位」的 ERROR。
+        if (
+            self.cloud_received_once
+            and not self.awaiting_verifier
+            and cloud_age_sec > self.cloud_stall_timeout_sec
+        ):
+            self.cloud_stall_status_count += 1
+            if self.cloud_stall_status_count % 5 == 1:
+                message = (
+                    f"定位点云断流：已 {cloud_age_sec:.1f}s 没有收到新的 {self.pointcloud_topic} 点云"
+                    f"（阈值 {self.cloud_stall_timeout_sec:.1f}s），无法继续全局重定位。"
+                    "请检查雷达驱动/转轴节点是否还在发布（常见原因：内存不足被 OOM 杀掉），"
+                    "以及 odom->lidar TF 是否一直查不到。"
+                )
+                self.publish_status("cloud_stall " + message)
+                if self.cloud_stall_status_count == 1:
+                    self.get_logger().error(message)
+                else:
+                    self.get_logger().warn(message)
+            return
+        # 运动期子图被糊点云污染，跳过匹配（首次冷启动定位除外，保证启动即尝试）。
+        # 方案3（running 纠偏）例外：它的全部意义就是在车走的时候配一次，这里放过它。
+        if (
+            self.enable_motion_stop_submap_reset
+            and not self._is_stopped
+            and self.has_localized_once
+            and not self._corr_is_running()
+        ):
+            self._skip_moving_log_count += 1
+            if self._skip_moving_log_count % 5 == 1:
+                self.publish_status("auto_retry skip_moving：运动期子图被糊点云污染，待停止后重定位")
+            return
+        # 等 verifier 结果期间不重复发查询；超时后重新采样（用最新点云）。
         if self.awaiting_verifier:
             wait_sec = (self.get_clock().now().nanoseconds - self.verifier_wait_started_ns) / 1e9
             if wait_sec < self.verifier_result_timeout_sec:
@@ -988,24 +2069,84 @@ class BevplaceRelocalizationNode(Node):
                 f"auto_retry attempt={self.attempt_count} verifier_timeout={wait_sec:.1f}s wait_odom_motion"
             )
 
+        # 子图规模闸门：已经定位过之后，碎子图就不发尝试，继续等静止帧攒够。
+        # 「停—转—停」的假静止会把子图反复清空，只拿 7~10 帧去检索时 BEVPlace 结果会乱跳
+        # （desc 0.23~0.40、内点比 0.08~0.19），验证器必然判不一致，白跑一次 torch 推理。
+        # 首次定位例外：冷启动要尽快出车，不等攒帧。
+        if self.has_localized_once:
+            with self._frames_lock:
+                attempt_frame_count = len(self.frames)
+                span_sec = 0.0
+                if attempt_frame_count >= 2:
+                    span_sec = (
+                        self.frames[-1].stamp.nanoseconds - self.frames[0].stamp.nanoseconds
+                    ) / 1e9
+            # 保护：缓存里最老帧到最新帧已经超过子图时间窗，说明时间窗已「装不下更多帧」
+            # （低频点云，例如雷达被饿到 1~2Hz），再等也到不了门槛。此时放弃门槛，
+            # 否则会永远等不到「够帧」而彻底不重定位。
+            window_saturated = span_sec >= self.local_submap_duration_sec
+            if attempt_frame_count < self.min_attempt_frames and not window_saturated:
+                self._waiting_frames_status_count += 1
+                if self._waiting_frames_status_count % 5 == 1:
+                    self.publish_status(
+                        f"auto_retry waiting_submap_size frames={attempt_frame_count}"
+                        f"/{self.min_attempt_frames} span={span_sec:.1f}s"
+                        "：子图还没攒够，碎子图会让 BEVPlace 位置乱跳"
+                    )
+                return
+        self._waiting_frames_status_count = 0
+
+        built = self.build_current_local_bev()
+        if built is None:
+            return
+        query_image, registration_points, odom_t_lidar, stamp = built
+
         moved, translation, yaw_deg = self.moved_since_last_attempt(odom_t_lidar)
-        stationary_wait_sec = 0.0
+        # 静止重试计时同时看「墙上时钟」和「点云时钟」，取较大者：
+        # 原来只用 stamp 差值，而 RSAIRY 原始点云 stamp 会走慢甚至停滞，点云一断差值恒为 0，
+        # stationary_retry_due 永远为假 → 重试静默失效。墙上时钟保证它总能按时触发。
+        stationary_wait_cloud_sec = 0.0
         if self.last_attempt_stamp is not None:
-            stationary_wait_sec = max(
+            stationary_wait_cloud_sec = max(
                 0.0, (stamp.nanoseconds - self.last_attempt_stamp.nanoseconds) / 1e9
             )
+        stationary_wait_wall_sec = 0.0
+        if self.last_attempt_wall_sec is not None:
+            stationary_wait_wall_sec = max(0.0, self.wall_now_sec() - self.last_attempt_wall_sec)
+        stationary_wait_sec = max(stationary_wait_cloud_sec, stationary_wait_wall_sec)
         stationary_retry_due = (
-            self.last_attempt_stamp is not None
+            (self.last_attempt_stamp is not None or self.last_attempt_wall_sec is not None)
             and stationary_wait_sec >= self.stationary_retry_period_sec
         )
-        if self.auto_retry_until_localized and not moved and not stationary_retry_due:
+        if self.correction_active:
+            # 纠偏（停靠 / 行进中）：车本来就不动（或本来就在动），「必须移动过 odom」
+            # 这条门不适用（否则每次都判「没动」而永远不发尝试）；节奏改由
+            # *_correction_retry_period_sec 控制——verifier 一次 small_gicp 要 1~3s，
+            # 密集重试只会把队列塞满。
+            if self._corr_require_stationary() and not self.correction_saw_stop:
+                # 停靠到站现在只看 1m/±10°，可能比车完全停稳更早发「停靠中」；
+                # _wakeup() 会把 _is_stopped 预置成 True，不能只信它。要求连续
+                # motion_stop_confirm_frames 个真实静止帧确认过再发 attempt。
+                self.publish_status(f"{self._corr_label()} waiting_stop：等车停稳再检索")
+                return
+            attempt_due = (
+                self.last_attempt_wall_sec is None
+                or stationary_wait_wall_sec >= self._corr_retry_period_sec()
+            )
+            if not attempt_due:
+                return
+            if self.correction_attempts >= self._corr_max_attempts():
+                self._end_correction("max_attempts")
+                return
+        elif self.auto_retry_until_localized and not moved and not stationary_retry_due:
             self.waiting_motion_status_count += 1
             # 限制等待日志频率；点云仍持续更新，达到门槛时立即使用最新帧。
             if self.waiting_motion_status_count % 5 == 1:
                 self.publish_status(
                     f"auto_retry waiting_odom_motion translation={translation:.3f}m "
                     f"yaw={yaw_deg:.2f}deg stationary_wait={stationary_wait_sec:.1f}s "
-                    f"latest_stamp={stamp.nanoseconds}"
+                    f"(wall={stationary_wait_wall_sec:.1f}s/cloud={stationary_wait_cloud_sec:.1f}s) "
+                    f"cloud_age={cloud_age_sec:.1f}s latest_stamp={stamp.nanoseconds}"
                 )
             return
 
@@ -1017,17 +2158,48 @@ class BevplaceRelocalizationNode(Node):
             )
         self.last_attempt_odom_t_lidar = odom_t_lidar.copy()
         self.last_attempt_stamp = stamp
+        self.last_attempt_wall_sec = self.wall_now_sec()
         self.attempt_count += 1
+        if self.correction_active:
+            self.correction_attempts += 1
+        attempt_label = self._corr_label() if self.correction_active else "auto_retry"
+        # 在 attempt 起点锁存模式：检索期间即使停靠纠偏抢占了 running，
+        # 这一轮的候选也仍然按 running 标记，不能被停靠纠偏认领。
+        attempt_mode = self.correction_mode if self.correction_active else "auto_retry"
+        # frame_age = 这次尝试用的子图「内容有多旧」；exact/fallback = 这份 odom 是按
+        # 该帧自己的 stamp 精确查到的、还是回退到「最新 TF」凑的。这两个数就是
+        # 「BEVPlace 拿到的 odom 是不是这一帧对应的时刻」的直接证据。
+        with self._frames_lock:
+            frame_count = len(self.frames)
+            newest_arrival = self.frames[-1].arrival_wall_sec if self.frames else 0.0
         self.publish_status(
-            f"auto_retry attempt={self.attempt_count} use_latest_cloud stamp={stamp.nanoseconds} "
-            f"frames={len(self.frames)}"
+            f"{attempt_label} attempt={self.attempt_count} use_latest_cloud stamp={stamp.nanoseconds} "
+            f"frames={frame_count} frame_age={self.wall_now_sec() - newest_arrival:.2f}s "
+            f"odom_tf_exact/fallback={self.exact_tf_lookup_count}/{self.latest_tf_fallback_count} "
+            f"odom_tf_deferred/dropped={self.odom_tf_deferred_count}/{self.odom_tf_dropped_count} "
+            # feat_cache=命中/未命中：未命中就意味着这一轮多跑了一次 CUDA 前向（0.09s）。
+            f"feat_cache={self.local_feat_cache_hits}/{self.local_feat_cache_misses}"
+            + (
+                f" correction={self.correction_attempts}/{self._corr_max_attempts()}"
+                if self.correction_active
+                else ""
+            )
         )
         descriptor, query_local_feat = self.infer_features(query_image)
-        search_mode, retrieval = self.select_retrieval(descriptor, odom_t_lidar)
+        search_mode, retrieval = self.select_retrieval(
+            descriptor, odom_t_lidar, correction_mode=self.correction_active
+        )
         candidates, fallback_count = self.score_retrieval(
             query_image, query_local_feat, odom_t_lidar, retrieval
         )
-        if not candidates and search_mode == "local" and self.local_search_fallback_to_global:
+        # 兜底全局搜索也要按模式分开：纠偏（停靠/行进中）默认不许回退全局（一旦回退
+        # 就可能跳到相似的另一条走廊），常规重定位仍按 local_search_fallback_to_global。
+        fallback_allowed = (
+            self._corr_fallback_to_global()
+            if self.correction_active
+            else self.local_search_fallback_to_global
+        )
+        if not candidates and search_mode == "local" and fallback_allowed:
             self.publish_status("odom_local_search 附近关键帧无通过候选，回退全局搜索重试。")
             candidates, fallback_count = self.score_retrieval(
                 query_image, query_local_feat, odom_t_lidar, self.top_k(descriptor)
@@ -1038,9 +2210,11 @@ class BevplaceRelocalizationNode(Node):
                 "等待 odom 运动或静止重试周期后使用最新点云重试。"
             )
             return
-        candidates.sort(key=lambda item: (-item.ransac_inliers, item.descriptor_distance))
+        # 退化走廊里 RANSAC 内点数是噪声，错误的同走廊邻居能拿到更多内点、把正确帧压到后面；
+        # 改为描述子距离优先(低距离=更像正确地点)，内点只作并列时的次级排序。
+        candidates.sort(key=lambda item: (item.descriptor_distance, -item.ransac_inliers))
         self.publish_source_cloud(registration_points, stamp)
-        self.publish_candidates(candidates, stamp)
+        self.publish_candidates(candidates, stamp, attempt_mode)
         self.awaiting_verifier = True
         self.verifier_wait_started_ns = self.get_clock().now().nanoseconds
         best = candidates[0]
@@ -1079,12 +2253,36 @@ class BevplaceRelocalizationNode(Node):
             f"bytes={len(msg.data)} voxel={self.verifier_source_voxel_leaf_size:.2f}m qos=RELIABLE"
         )
 
-    def publish_candidates(self, candidates: Sequence[CandidateResult], stamp: Time) -> None:
+    def publish_candidates(
+        self, candidates: Sequence[CandidateResult], stamp: Time, attempt_mode: str) -> None:
         selected = list(candidates[: self.top_k_candidates])
         # PoseArray 本身不携带关键帧 ID；用同一时间戳发布 ID 数组，供 verifier
         # 精确加载 manifest 中对应的 keyframes/*.pcd，避免按位置猜测关键帧。
+        # data[1] 位置放一个负数哨兵 -(该次尝试序号+1)：验证器把它当「这是第几次尝试」，
+        # 原样回显在 accept/reject 里，本节点据此判断回执是否还属于它在等的那一次。
+        # 负数在验证器的 ID 解析里本来就被跳过，所以老验证器也能正常读（只是不带序号）。
+        self.verdict_seq += 1
+        seq = self.verdict_seq
+        self._attempt_modes[seq] = attempt_mode
+        # 只把「属于当前模式」的 attempt 设为等待项：
+        #   - 停靠纠偏启动后，之前 running 的 attempt 即使晚发布，也不能覆盖停靠的等待序号；
+        #   - 它的回执会因 seq/mode 不匹配被忽略，停靠纠偏继续走自己的 full 尝试。
+        current_mode = self.correction_mode if self.correction_active else "auto_retry"
+        if attempt_mode == current_mode:
+            self.awaiting_verdict_seq = seq
+        # running_correction_mode == yaw_only 时，本轮（且只有本轮）额外带一个哨兵，
+        # 让验证器只落地旋转、绕机器人当前位置转，平移等停靠点静止后再说。
+        # 用 attempt 起点锁存的 attempt_mode，而不是可能已被停靠抢占的 self.correction_mode。
+        yaw_only = (
+            attempt_mode == "running"
+            and self.running_correction_mode == "yaw_only"
+        )
         ids_msg = Int64MultiArray()
-        ids_msg.data = [int(stamp.nanoseconds)] + [int(candidate.entry.keyframe_id) for candidate in selected]
+        ids_msg.data = (
+            [int(stamp.nanoseconds), -(seq + 1)]
+            + ([self._YAW_ONLY_SENTINEL] if yaw_only else [])
+            + [int(candidate.entry.keyframe_id) for candidate in selected]
+        )
         self.candidate_ids_pub.publish(ids_msg)
 
         msg = PoseArray()
@@ -1117,9 +2315,23 @@ class BevplaceRelocalizationNode(Node):
 
 def main() -> None:
     rclpy.init()
+    executor = None
     try:
         node = BevplaceRelocalizationNode()
-        rclpy.spin(node)
+        # 用多线程执行器 + tf2 自带的 ReentrantCallbackGroup：
+        # 一次尝试要跑 torch 推理 + RANSAC，实测能把回调队列压住十几秒；单线程 spin 时
+        # /tf 订阅会跟着饿死，TF 缓冲里「最新」的 odom 就是十几秒前的那个，于是每帧点云
+        # 配到的 odom 都是过时的（这正是现场看到的「odom 明明准确，BEVPlace 却用了过时
+        # odom」）。多线程后 /tf 在另一个线程持续进缓冲，本节点其余回调仍在同一个互斥组里
+        # 串行执行（frames 队列等状态不会被并发修改）。
+        threads = int(node.get_parameter("executor_threads").value)
+        if threads <= 1:
+            # 逃生门：executor_threads:=1 回到单线程 spin（旧行为，TF 会被 torch 卡住饿死）。
+            rclpy.spin(node)
+        else:
+            executor = MultiThreadedExecutor(num_threads=max(2, threads))
+            executor.add_node(node)
+            executor.spin()
     except KeyboardInterrupt:
         pass
     except Exception:
@@ -1131,6 +2343,8 @@ def main() -> None:
             traceback.print_exc(file=handle)
         raise
     finally:
+        if executor is not None:
+            executor.shutdown()
         if rclpy.ok():
             rclpy.shutdown()
 

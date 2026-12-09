@@ -1,0 +1,20 @@
+[Unit]
+Description=Bring up can0 with TX verification and auto re-probe of mttcan
+Documentation=file:/usr/local/bin/can_bringup_verify.sh
+After=network.target
+Wants=network.target
+# 必须在 can-irq-affinity 之前：本服务可能会 unbind/bind 驱动，网卡重建后
+# IRQ 号会变，中断亲和要在那之后重新设。
+Before=can-irq-affinity.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/can_bringup_verify.sh
+# 自检失败时保留非 0 退出码，方便 systemctl status 一眼看到
+RemainAfterExit=yes
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

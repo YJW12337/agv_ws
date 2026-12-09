@@ -1,7 +1,7 @@
 local_obstacle_cloud_filter_node:
   ros__parameters:
-    # 输入必须是 FAST-LIO 去畸变并已转换成 ROS 标准轴的点云。
-    input_topic: /cloud_registered_imu
+    # 输入原始 /rslidar_points 转 ROS 轴后的稳定云（不经过 FAST-LIO IMU 去畸变，静止零漂移）。
+    input_topic: /cloud_registered_imu_raw
     obstacle_topic: /fastlio_nav2/local_obstacles
     clearing_topic: /fastlio_nav2/local_clearing
 

@@ -147,6 +147,23 @@ def generate_launch_description():
             name="rslidar_sdk_node",
             output=output,
             parameters=[{"config_path": rslidar_config}],
+            # 雷达驱动必须能自愈：Jetson 内存吃紧时内核 global_oom 优先杀 RSS 最大的进程，
+            # 实测被杀的就是它（journalctl: Out of memory: Killed process (rslidar_sdk_nod)
+            # anon-rss:3206668kB）。没有 respawn 时驱动一死点云流永久断掉，定位/避障全部失效，
+            # 而现场只看到「算法不工作」。加上 respawn 后，被内核杀或被内存看门狗主动回收
+            # （system_memory_watchdog 的 rss_limit / recycle）都能在几秒内自己拉起来。
+            # glibc 对 >128KB 的释放块默认用动态 mmap 阈值：每帧 2.2MB 的 PointCloud2
+            # 分配（toRosMsg 的 data.resize）第一次走 mmap，释放后阈值被抬到 2.2MB，
+            # 之后这些帧改从堆里分配、free 后不还给内核 —— 实测 RSS +11~12MB/s，涨到
+            # 1.4GB 被内存看门狗回收。固定阈值后大块重新走 mmap，munmap 即归还；
+            # arena 限制到 2 个，避免每个线程各自留一个堆区。
+            additional_env={
+                "MALLOC_MMAP_THRESHOLD_": "131072",
+                "MALLOC_TRIM_THRESHOLD_": "131072",
+                "MALLOC_ARENA_MAX": "2",
+            },
+            respawn=True,
+            respawn_delay=2.0,
             condition=IfCondition(start_rslidar),
         ),
         OpaqueFunction(function=create_fastlio_node),

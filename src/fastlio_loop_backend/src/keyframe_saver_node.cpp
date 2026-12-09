@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -113,6 +114,13 @@ public:
     translation_threshold_m_ = declare_parameter<double>("translation_threshold_m", 0.35);
     rotation_threshold_deg_ = declare_parameter<double>("rotation_threshold_deg", 12.0);
     time_threshold_sec_ = declare_parameter<double>("time_threshold_sec", 0.5);
+    // 定时兜底也要真动过才存：原地静止时 position 不变，若只看时间就会每秒落一个
+    // 完全重复的关键帧（实测导航时静止约 1.3MB/s 写盘、5 分钟 323MB / 248 帧），
+    // 既浪费磁盘，也让位姿图/scan-context 里塞满同一位姿的重复节点。
+    min_motion_for_time_keyframe_m_ =
+      declare_parameter<double>("min_motion_for_time_keyframe_m", 0.05);
+    min_rotation_for_time_keyframe_deg_ =
+      declare_parameter<double>("min_rotation_for_time_keyframe_deg", 1.0);
     max_pair_time_diff_sec_ = declare_parameter<double>("max_pair_time_diff_sec", 0.03);
     sync_buffer_size_ = declare_parameter<int>("sync_buffer_size", 300);
     min_points_ = static_cast<std::size_t>(declare_parameter<int>("min_points", 30));
@@ -161,6 +169,12 @@ private:
     }
     if (time_threshold_sec_ <= 0.0) {
       throw std::runtime_error("time_threshold_sec must be positive");
+    }
+    if (min_motion_for_time_keyframe_m_ < 0.0) {
+      throw std::runtime_error("min_motion_for_time_keyframe_m must be non-negative");
+    }
+    if (min_rotation_for_time_keyframe_deg_ < 0.0) {
+      throw std::runtime_error("min_rotation_for_time_keyframe_deg must be non-negative");
     }
     if (max_pair_time_diff_sec_ < 0.0) {
       throw std::runtime_error("max_pair_time_diff_sec must be non-negative");
@@ -299,6 +313,7 @@ private:
 
   void try_save_keyframe()
   {
+    if (save_disabled_) return;
     while (true) {
       SyncedPair pair;
       {
@@ -332,7 +347,11 @@ private:
         } else if (rotation >= rotation_threshold_deg_) {
           should_save = true;
           reason = "rotation";
-        } else if (elapsed >= time_threshold_sec_) {
+        } else if (
+          elapsed >= time_threshold_sec_ &&
+          (distance >= min_motion_for_time_keyframe_m_ ||
+          rotation >= min_rotation_for_time_keyframe_deg_))
+        {
           should_save = true;
           reason = "time";
         }
@@ -362,6 +381,7 @@ private:
     const double odom_stamp,
     const double stamp_diff)
   {
+    if (save_disabled_) return;
     const auto pcd_name = make_keyframe_name(next_index_);
     const auto pcd_path = keyframes_dir_ / pcd_name;
 
@@ -380,9 +400,24 @@ private:
     }
 
     pcl::PCDWriter writer;
-    const int result = writer.writeBinary<Point>(pcd_path.string(), pcl_cloud);
+    int result = -1;
+    try {
+      result = writer.writeBinary<Point>(pcd_path.string(), pcl_cloud);
+    } catch (const std::exception & exc) {
+      RCLCPP_ERROR(get_logger(), "写关键帧 PCD 异常，停止保存: %s (%s)",
+                   pcd_path.string().c_str(), exc.what());
+      save_disabled_ = true;
+      return;
+    } catch (...) {
+      RCLCPP_ERROR(get_logger(), "写关键帧 PCD 未知异常，停止保存: %s",
+                   pcd_path.string().c_str());
+      save_disabled_ = true;
+      return;
+    }
     if (result != 0) {
-      RCLCPP_ERROR(get_logger(), "Failed to write keyframe PCD: %s", pcd_path.string().c_str());
+      RCLCPP_ERROR(get_logger(), "Failed to write keyframe PCD: %s (result=%d)",
+                   pcd_path.string().c_str(), result);
+      save_disabled_ = true;
       return;
     }
 
@@ -394,6 +429,12 @@ private:
                   << orientation.w() << ' '
                   << std::setprecision(9) << cloud_stamp << ' ' << odom_stamp << ' ' << stamp_diff << '\n';
     poses_stream_.flush();
+    if (!poses_stream_) {
+      RCLCPP_ERROR(get_logger(), "关键帧 poses 写入失败（可能磁盘满），停止保存: %s",
+                   poses_path_.string().c_str());
+      save_disabled_ = true;
+      return;
+    }
 
     fastlio_loop_backend::msg::Keyframe keyframe_msg;
     keyframe_msg.header = odom.header;
@@ -428,6 +469,8 @@ private:
   double translation_threshold_m_{0.35};
   double rotation_threshold_deg_{12.0};
   double time_threshold_sec_{0.5};
+  double min_motion_for_time_keyframe_m_{0.05};
+  double min_rotation_for_time_keyframe_deg_{1.0};
   double max_pair_time_diff_sec_{0.03};
   int sync_buffer_size_{300};
   std::size_t min_points_{30};
@@ -441,6 +484,7 @@ private:
   std::filesystem::path poses_path_;
   std::ofstream poses_stream_;
   std::size_t next_index_{0};
+  bool save_disabled_{false};   // 磁盘满/写失败后停止保存，避免 PCL 写异常 abort 整个节点
 
   std::mutex mutex_;
   std::deque<sensor_msgs::msg::PointCloud2::SharedPtr> cloud_buffer_;

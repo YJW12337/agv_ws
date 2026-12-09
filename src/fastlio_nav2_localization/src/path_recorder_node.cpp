@@ -2,7 +2,27 @@
 // path_recorder_node.cpp — 人工驾驶路径录制器 ("示教"阶段)
 //
 // 自动检测 /cmd_vel 上的人工控制指令 (keyboard / joystick),
-// 从 TF (map→base_footprint) 采样机器人位姿, 保存为 YAML 路径文件.
+// 采样机器人位姿, 保存为 YAML 路径文件.
+//
+// 录制坐标系 = **odom 原坐标**, 不做任何对齐:
+//   直接查 odom->robot_frame 连续采点, 存盘 global_frame 就写 odom.
+//   定位的 map->odom 修正一概不进轨迹 —— 录制途中定位怎么修, 轨迹形状都不变
+//   (代价: odom 相对 map 的长距离漂移原样保留).
+//   把路径放到 map 下是**回放端**的事: path_loader 读盘后按当前定位做一次刚体对齐,
+//   见 path_loader.py 的 align_mode.
+//
+// 采点门控 (只影响"采不采", 不动已采到的点):
+//   - 距离门: 距上一个点 < min_point_distance 不采
+//   - 静止门: 滑动窗口速度 < min_record_speed 且持续 > still_time 不采
+//
+// 存盘前抽稀 (2026-11-02 改, 见 path_geometry.hpp):
+//   - 每 path_point_spacing (默认 5m) 留一个路径点, 只丢点不改点
+//   - **原地转向点必须保留**: 位置几乎不动、朝向转 >inplace_keep_yaw 的那一段,
+//     保留入弯点和出弯点, 否则回放时不知道要在那里原地转
+//   - 拐点保护: 偏离首尾弦 >path_corner_tol 的极值点也保留, 弯道不被弦切掉
+//
+// 刻意**没有**的东西 (2026-11-02 去掉): odom→map 单次对齐锚点 / 定位跳变门 /
+// 原地转向折叠. 原地转向的密集点原样存盘, 由回放端 path_follower 合并成角点.
 //
 // 自动检测逻辑:
 //   - 收到非零 /cmd_vel → 自动开始录制
@@ -11,7 +31,7 @@
 // 服务 (兼容手动控制):
 //   /path_recorder/start      开始录制
 //   /path_recorder/pause      暂停 / 继续
-//   /path_recorder/finish     结束 → 简化 → 保存 YAML → 发布 Path
+//   /path_recorder/finish     结束 → 抽稀 → 保存 YAML → 发布 Path
 //   /path_recorder/clear      清除
 //   /path_recorder/get_path   返回已保存的路径 (JSON)
 //
@@ -25,13 +45,17 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
 #include <dirent.h>
+
+#include "path_geometry.hpp"
 
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -45,15 +69,8 @@
 // ==================================================================
 // 工具函数
 // ==================================================================
-struct Vec2d { double x, y; };
-
-inline double dist_sq(const Vec2d& a, const Vec2d& b) {
-  double dx = a.x - b.x, dy = a.y - b.y;
-  return dx * dx + dy * dy;
-}
-inline double dist(const Vec2d& a, const Vec2d& b) {
-  return std::hypot(a.x - b.x, a.y - b.y);
-}
+using path_geom::Pose;    // 录制点: x/y/yaw + 时间戳
+using path_geom::dist;
 
 inline double quat_to_yaw(double x, double y, double z, double w) {
   return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
@@ -106,53 +123,22 @@ static std::string latest_session_dir(const std::string& root) {
 }
 
 // ==================================================================
-// Douglas-Peucker 路径简化
+// 抽稀: 见 path_geometry.hpp 的 decimate_path (每 <=spacing 一点,
+// 原地转向段保留入弯/出弯, 拐点不被弦切掉)
 // ==================================================================
-static std::vector<Vec2d> dp_simplify(const std::vector<Vec2d>& pts,
-                                       double epsilon, int lo, int hi) {
-  if (hi - lo <= 1) return {pts[lo], pts[hi]};
-
-  double max_d2 = 0.0;
-  int    max_i  = lo;
-  double x0 = pts[lo].x, y0 = pts[lo].y;
-  double x1 = pts[hi].x, y1 = pts[hi].y;
-  double dx = x1 - x0, dy = y1 - y0;
-  double len2 = dx * dx + dy * dy;
-
-  for (int i = lo + 1; i < hi; ++i) {
-    double d2;
-    if (len2 < 1e-12) {
-      d2 = dist_sq(pts[i], pts[lo]);
-    } else {
-      double t = std::max(0.0, std::min(1.0,
-        ((pts[i].x - x0) * dx + (pts[i].y - y0) * dy) / len2));
-      double px = x0 + t * dx, py = y0 + t * dy;
-      d2 = dist_sq(pts[i], {px, py});
-    }
-    if (d2 > max_d2) { max_d2 = d2; max_i = i; }
-  }
-
-  if (max_d2 > epsilon * epsilon) {
-    auto left  = dp_simplify(pts, epsilon, lo, max_i);
-    auto right = dp_simplify(pts, epsilon, max_i, hi);
-    left.pop_back();
-    left.insert(left.end(), right.begin(), right.end());
-    return left;
-  }
-  return {pts[lo], pts[hi]};
-}
 
 // ==================================================================
 // PathRecorderNode
 // ==================================================================
 class PathRecorderNode : public rclcpp::Node {
 public:
-  struct Pose { double x, y, yaw; double t; };
-
   PathRecorderNode() : Node("path_recorder") {
     // ---- 参数 ----
-    robot_frame_  = declare_parameter<std::string>("robot_frame", "base_footprint");
-    global_frame_ = declare_parameter<std::string>("global_frame", "map");
+    // base_link 而不是 base_footprint：URDF 里两帧 origin 都是 0 0 0 完全重合，但
+    // FAST-LIO 当 odom 时 odom->base_link 是动态发布，base_footprint 会从 tf 树里消失，
+    // 用它录不出轨迹。轮速 odom 模式下换 base_link 等价。
+    robot_frame_  = declare_parameter<std::string>("robot_frame", "base_link");
+    odom_frame_   = declare_parameter<std::string>("odom_frame", "odom");
     min_dist_     = declare_parameter<double>("min_point_distance", 0.05);
     record_rate_  = declare_parameter<double>("record_rate", 10.0);
     output_root_  = declare_parameter<std::string>(
@@ -163,8 +149,19 @@ public:
       if (home) output_root_ = std::string(home) + output_root_.substr(1);
     }
     session_name_ = declare_parameter<std::string>("session_name", "");
-    epsilon_      = declare_parameter<double>("simplify_epsilon", 0.02);
     auto_record_  = declare_parameter<bool>("auto_record", true);
+
+    // ---- 抽稀 (存盘时): 每 path_point_spacing 米一个路径点, 但原地转向段和拐点保留 ----
+    path_point_spacing_ = declare_parameter<double>("path_point_spacing", 5.0);   // m
+    path_corner_tol_    = declare_parameter<double>("path_corner_tol", 0.15);     // m
+    inplace_keep_dist_  = declare_parameter<double>("inplace_keep_dist", 0.30);   // m
+    inplace_keep_yaw_   = declare_parameter<double>("inplace_keep_yaw_deg", 30.0);  // deg
+
+    // ---- 静止门 (停着不采点): 定位在静止时的漂移不会再画出毛球 ----
+    record_only_when_moving_ = declare_parameter<bool>("record_only_when_moving", true);
+    min_record_speed_ = declare_parameter<double>("min_record_speed", 0.05);  // m/s
+    still_time_       = declare_parameter<double>("still_time", 0.5);         // s
+    speed_window_     = declare_parameter<double>("speed_window", 0.5);       // s, 测速滑窗
 
     // ---- 日志 (输出到 地图文件夹/导航log) ----
     log_enabled_ = declare_parameter<bool>("log_enabled", true);
@@ -211,9 +208,28 @@ public:
     RCLCPP_INFO(get_logger(),
       "PathRecorder 就绪 — %s, /path_recorder/start 手动开始",
       auto_record_ ? "自动检测 cmd_vel" : "纯手动模式");
+    RCLCPP_INFO(get_logger(),
+      "采点: %s->%s 原生坐标 (不对齐) | 静止门=%s(%.2fm/s,%.1fs) | "
+      "抽稀=每%.1fm一点 (拐点容差%.2fm, 原地转向段保留: %.2fm/%.0f°)",
+      odom_frame_.c_str(), robot_frame_.c_str(),
+      record_only_when_moving_ ? "开" : "关", min_record_speed_, still_time_,
+      path_point_spacing_, path_corner_tol_, inplace_keep_dist_, inplace_keep_yaw_);
   }
 
 private:
+  // ======================== 开始录制 ========================
+  void begin_recording(const char* reason) {
+    points_.clear();
+    simplified_.clear();
+    speed_win_.clear();
+    still_acc_    = 0.0;
+    last_query_t_ = 0.0;
+    recording_ = true;
+    paused_    = false;
+    finished_  = false;
+    RCLCPP_INFO(get_logger(), "🔴 %s — 开始录制", reason);
+    log_event(std::string(reason) + ", 开始录制");
+  }
   // ======================== cmd_vel 回调 (自动检测) ========================
   void cmd_vel_cb(const geometry_msgs::msg::Twist::SharedPtr msg) {
     if (!auto_record_) return;
@@ -224,12 +240,7 @@ private:
     if (moving) {
       if (!recording_ && !finished_) {
         // 检测到运动, 自动开始
-        points_.clear();
-        recording_ = true;
-        paused_    = false;
-        finished_  = false;
-        RCLCPP_INFO(get_logger(), "🔴 自动检测到人工控制 — 开始录制");
-        log_event("自动检测到人工控制, 开始录制");
+        begin_recording("自动检测到人工控制");
       }
     }
   }
@@ -237,12 +248,8 @@ private:
   // ======================== 服务回调 ========================
   void start_cb(const std_srvs::srv::Trigger::Request::SharedPtr,
                 std_srvs::srv::Trigger::Response::SharedPtr res) {
-    points_.clear();
-    recording_ = true;
-    paused_    = false;
-    finished_  = false;
-    RCLCPP_INFO(get_logger(), "🔴 手动开始录制 — 请驾驶机器人");
-    log_event("手动开始录制");
+    begin_recording("手动开始录制");
+    RCLCPP_INFO(get_logger(), "请驾驶机器人");
     res->success = true; res->message = "开始录制";
   }
 
@@ -307,20 +314,53 @@ private:
     auto pose = get_robot_pose();
     if (!pose) return;
 
-    // 距离过滤: 静止时不堆积点
-    if (!points_.empty() && dist({points_.back().x, points_.back().y},
-                                  {pose->x, pose->y}) < min_dist_)
+    // ---- 滑动窗口测速 (单点跳变不会立刻被当成"在动") ----
+    speed_win_.push_back({pose->t, pose->x, pose->y});
+    while (speed_win_.size() > 2 && pose->t - speed_win_.front().t > speed_window_)
+      speed_win_.pop_front();
+
+    const double dt_nom = (last_query_t_ > 0.0 && pose->t > last_query_t_)
+                            ? (pose->t - last_query_t_)
+                            : 1.0 / std::max(1.0, record_rate_);
+    last_query_t_ = pose->t;
+
+    double speed = 0.0;
+    if (speed_win_.size() >= 2) {
+      const auto& a = speed_win_.front();
+      const auto& b = speed_win_.back();
+      const double span = b.t - a.t;
+      if (span > 1e-3) speed = std::hypot(b.x - a.x, b.y - a.y) / span;
+    }
+
+    // ---- 静止门: 停着不采点 ----
+    if (record_only_when_moving_) {
+      still_acc_ = (speed < min_record_speed_) ? still_acc_ + dt_nom : 0.0;
+      if (still_acc_ >= still_time_ && !points_.empty()) {
+        if (!still_logged_) {
+          still_logged_ = true;
+          log_event("静止 " + std::to_string(int(still_acc_ * 1000) / 1000.0) +
+                    "s 以上, 暂停采点 (点=" + std::to_string(points_.size()) + ")");
+        }
+        return;  // 恢复运动后从最后一个点继续接, 不会在停着的地方堆点
+      }
+    }
+
+    // ---- 距离门: 静止时不堆积点 ----
+    if (!points_.empty() &&
+        dist({points_.back().x, points_.back().y}, {pose->x, pose->y}) < min_dist_)
       return;
 
     points_.push_back(*pose);
+    still_logged_ = false;
     publish_track();
   }
 
   // ======================== TF 查询 ========================
   std::optional<Pose> get_robot_pose() {
+    // 只查 odom->robot_frame: 连续、不掺 map->odom 修正
     try {
       auto t = tf_buffer_->lookupTransform(
-          global_frame_, robot_frame_, tf2::TimePointZero, tf2::durationFromSec(0.3));
+          odom_frame_, robot_frame_, tf2::TimePointZero, tf2::durationFromSec(0.3));
       double yaw = quat_to_yaw(t.transform.rotation.x, t.transform.rotation.y,
                                t.transform.rotation.z, t.transform.rotation.w);
       double sec = static_cast<double>(t.header.stamp.sec) +
@@ -333,22 +373,13 @@ private:
   bool do_finish(std::string& out_msg) {
     size_t raw_count = points_.size();
 
-    // 2D 简化 (忽略 yaw)
-    std::vector<Vec2d> raw_pts;
-    for (const auto& p : points_) raw_pts.push_back({p.x, p.y});
-    auto simplified_xy = dp_simplify(raw_pts, epsilon_, 0, raw_pts.size() - 1);
-
-    // 从原始点中找到简化点对应的完整 Poses (保持 yaw 和 时间戳)
-    simplified_.clear();
-    size_t j = 0;
-    for (size_t i = 0; i < simplified_xy.size(); ++i) {
-      // 向后搜索匹配的原始点
-      while (j < points_.size() &&
-             dist({points_[j].x, points_[j].y}, simplified_xy[i]) > epsilon_ * 0.5)
-        ++j;
-      if (j < points_.size())
-        simplified_.push_back(points_[j]);
-    }
+    // ---- 抽稀: 每 <=path_point_spacing_ 米一个点, 原地转向段/拐点保留 ----
+    // 只丢点不改点: 保留下来的点坐标和朝向与录制时完全一致
+    const std::string coord_note = odom_frame_ + " 原生坐标 (未对齐)";
+    simplified_ = path_geom::decimate_path(
+        points_, path_point_spacing_, path_corner_tol_,
+        inplace_keep_dist_, inplace_keep_yaw_);
+    if (simplified_.size() < 2) simplified_ = points_;
 
     // 计算统计
     double total_len = 0.0;
@@ -360,31 +391,37 @@ private:
     if (simplified_.size() >= 2)
       duration = simplified_.back().t - simplified_.front().t;
 
-    RCLCPP_INFO(get_logger(), "📐 路径简化: %zu → %zu 点, %.2f m, %.1f s",
-                raw_count, simplified_.size(), total_len, duration);
+    RCLCPP_INFO(get_logger(),
+                "📐 路径抽稀: %zu → %zu 点 (每≤%.1fm 一点, 原地转向段保留), "
+                "%.2f m, %.1f s, %s",
+                raw_count, simplified_.size(), path_point_spacing_,
+                total_len, duration, coord_note.c_str());
 
     // 保存 YAML
-    std::string yaml_path = save_yaml(simplified_, total_len, duration);
+    std::string yaml_path = save_yaml(simplified_, total_len, duration, coord_note);
     publish_saved_path();
 
     out_msg = "已保存: " + yaml_path +
+              "\n坐标: " + coord_note +
               "\n原始点数: " + std::to_string(raw_count) +
-              "\n简化后: " + std::to_string(simplified_.size()) +
+              "\n抽稀后: " + std::to_string(simplified_.size()) +
               "\n总长: " + std::to_string(static_cast<int>(total_len)) + "m" +
               "\n时长: " + std::to_string(static_cast<int>(duration)) + "s";
 
     RCLCPP_INFO(get_logger(), "✅ 路径录制完成: %s", out_msg.c_str());
     log_event("录制完成, 原始点=" + std::to_string(raw_count) +
-              " 简化点=" + std::to_string(simplified_.size()) +
+              " 抽稀点=" + std::to_string(simplified_.size()) +
               " 总长=" + std::to_string(total_len) + "m" +
               " 时长=" + std::to_string(duration) + "s" +
+              " 坐标=" + coord_note +
               " 文件=" + saved_path_);
     return true;
   }
 
   // ======================== 保存 YAML ========================
   std::string save_yaml(const std::vector<Pose>& pts,
-                        double total_len, double duration) {
+                        double total_len, double duration,
+                        const std::string& coord_note) {
     std::string session = session_name_;
     if (session.empty()) {
       session = latest_session_dir(output_root_);
@@ -416,10 +453,12 @@ private:
     f << "# 顶点数: " << pts.size() << "\n";
     f << "# 总长度: " << std::fixed << std::setprecision(2) << total_len << " m\n";
     f << "# 持续时间: " << std::fixed << std::setprecision(1) << duration << " s\n";
+    f << "# 坐标来源: " << coord_note << "\n";
+    f << "# 回放对齐: 由 path_loader 按当前定位做一次刚体变换后再跟踪 (见 align_mode)\n";
     f << "# 格式: [x, y, yaw, timestamp_sec]\n\n";
     f << "/* path_recorder */:\n";
     f << "  ros__parameters:\n";
-    f << "    global_frame: \"" << global_frame_ << "\"\n";
+    f << "    global_frame: \"" << odom_frame_ << "\"\n";
     f << "    robot_frame: \"" << robot_frame_ << "\"\n";
     f << "    recorded_path:\n";
     for (const auto& p : pts)
@@ -441,7 +480,7 @@ private:
   void publish_track() {
     auto msg = nav_msgs::msg::Path();
     msg.header.stamp = now();
-    msg.header.frame_id = global_frame_;
+    msg.header.frame_id = odom_frame_;  // 实时轨迹就是 odom 原坐标
     for (const auto& p : points_) {
       geometry_msgs::msg::PoseStamped ps;
       ps.header = msg.header;
@@ -461,7 +500,7 @@ private:
 
     auto msg = nav_msgs::msg::Path();
     msg.header.stamp = now();
-    msg.header.frame_id = global_frame_;
+    msg.header.frame_id = odom_frame_;
     for (const auto& p : pts) {
       geometry_msgs::msg::PoseStamped ps;
       ps.header = msg.header;
@@ -499,9 +538,24 @@ private:
   }
 
   // ======================== 成员 ========================
-  std::string robot_frame_, global_frame_, output_root_, session_name_;
-  double min_dist_, record_rate_, epsilon_;
+  struct TimedPose { double t, x, y; };
+
+  std::string robot_frame_, odom_frame_, output_root_, session_name_;
+  double min_dist_, record_rate_;
   bool auto_record_;
+
+  // 抽稀 (存盘时)
+  double path_point_spacing_ = 5.0;    // 每 <= 这么多米一个路径点
+  double path_corner_tol_ = 0.15;      // 偏离首尾弦超过它就先采拐点
+  double inplace_keep_dist_ = 0.30;    // 原地转向: 段内点到段首最大位移
+  double inplace_keep_yaw_ = 30.0;     // 原地转向: 段内累计转角下限 (deg)
+
+  // 采点门控
+  bool   record_only_when_moving_ = true;
+  double min_record_speed_ = 0.05, still_time_ = 0.5, speed_window_ = 0.5;
+  std::deque<TimedPose> speed_win_;
+  double  still_acc_ = 0.0, last_query_t_ = 0.0;
+  bool    still_logged_ = false;
   // 日志
   bool log_enabled_ = true;
   std::string log_dir_, log_path_;

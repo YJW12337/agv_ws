@@ -2,6 +2,7 @@
 
 import os
 import select
+import signal
 import sys
 import rclpy
 
@@ -65,33 +66,61 @@ speedBindings={
 }
 
 # 速度参数见 main() 中的 speed= / turn=
-def get_key(settings):
+# 注意: 这里必须直接用 os.read(fd) 读, 不能用 sys.stdin.read(1)。
+# sys.stdin 是带缓冲的文本流, select 只看内核 fd 是否可读; 而一次
+# sys.stdin.read(1) 会把内核里已经排队的多个按键一起预读进 Python 缓冲区,
+# 之后 fd 已空 -> select 报"无数据", 陈键却留在缓冲区里, 要等到下次按键
+# 才被吐出来。表现就是"按 A 出的却是 B"、连按丢键, 且只有重启进程才恢复。
+def get_key():
     if os.name == 'nt':
-        return msvcrt.getch().decode('utf-8')
-    tty.setraw(sys.stdin.fileno())
-    rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-    if rlist:
-        key = sys.stdin.read(1)
-    else:
-        key = ''
-
-    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
-    return key
+        return msvcrt.getch().decode('utf-8', 'ignore')
+    fd = sys.stdin.fileno()
+    rlist, _, _ = select.select([fd], [], [], 0.1)
+    if not rlist:
+        return ''
+    # fd 已就绪, 读 1 字节不会阻塞; 不预读, 剩余按键留给下一轮
+    return os.read(fd, 1).decode('utf-8', 'ignore')
 
 def print_vels(speed, turn):
     print('currently:\tspeed {0}\t turn {1} '.format(speed, turn))
 
 def main():
     settings = None
+    fd = None
     if os.name != 'nt':
-        settings = termios.tcgetattr(sys.stdin)
+        fd = sys.stdin.fileno()
+        settings = termios.tcgetattr(fd)
+        # 同一终端里上一次节点被 kill 时可能没恢复 termios, 输入队列会残留
+        # 陈键(包括误触的 'b' -> 切 OmniMode), 先丢掉, 否则第一下按键就错位。
+        termios.tcflush(fd, termios.TCIFLUSH)
     rclpy.init()
 
     qos = QoSProfile(depth=10)
     node = rclpy.create_node('wheeltec_keyboard')
     pub = node.create_publisher(Twist, 'cmd_vel', qos)
-    speed = 0.2   # 线速度 m/s（可用 w/x/e/c 动态调节）
-    turn  = 0.35  # 角速度 rad/s
+
+    if os.name != 'nt':
+        # 整个运行期保持 raw, 不再每 100ms 在 raw/cooked 之间来回切:
+        # 切换窗口里到达的键会先进行缓冲, 变成"一次多个字节"的突发。
+        tty.setraw(fd)
+        # setraw 会把输出侧的 OPOST 也关掉, print 的 '\n' 就不再转 '\r\n',
+        # 终端会打出阶梯状。只把输出后处理还回来, 输入侧保持 raw。
+        raw = termios.tcgetattr(fd)
+        raw[1] |= termios.OPOST | termios.ONLCR
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+
+        def _on_signal(signum, frame):
+            raise KeyboardInterrupt
+
+        # 被 kill / 关终端时也要走 finally 恢复 termios, 否则终端会卡在 raw
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGHUP, _on_signal)
+    speed = 0.2   # 线速度 m/s（可用 w/x 动态调节）
+    # 角速度 rad/s（可用 e/c 动态调节）。底盘收到多少就用多少，没有硬限幅：
+    # 以前这个限幅在 cmd_vel_safety_stop_node 的 max_angular_vel=0.4 里，节点停用后
+    # 手控角速度会直接按这里的值下发。0.4 与 RPP 的 rotate_to_heading_angular_vel 对齐，
+    # 也是开环占空比底盘不出现过冲的保守值。
+    turn  = 0.4
     x      = 0.0
     th     = 0.0
     count  = 0.0
@@ -107,9 +136,9 @@ def main():
         print(msg)
         print_vels(speed, turn)
         while(1):
-            key = get_key(settings)
+            key = get_key()
             if key == 'b':
-                Omni = ~Omni
+                Omni = 1 - Omni
                 if Omni:
                     print("Switch to OmniMode")
                     moveBindings['.'] = [-1,-1]
@@ -194,6 +223,9 @@ def main():
                 twist.angular.z = 0.0
             pub.publish(twist)
 
+    except KeyboardInterrupt:
+        pass
+
     except Exception as e:
         print(e)
 
@@ -207,8 +239,8 @@ def main():
         twist.angular.z = 0.0
         pub.publish(twist)
 
-        if os.name != 'nt':
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+        if os.name != 'nt' and settings is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, settings)
 
 if __name__ == '__main__':
     main()

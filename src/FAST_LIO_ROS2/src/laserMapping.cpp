@@ -38,6 +38,7 @@
 #include <cmath>
 #include <thread>
 #include <fstream>
+#include <filesystem>
 #include <csignal>
 #include <chrono>
 #include <iomanip>
@@ -46,6 +47,7 @@
 #include <cstdint>
 #include <atomic>
 #include <sstream>
+#include <unordered_map>
 #include <unistd.h>
 #include <Python.h>
 #include <so3_math.h>
@@ -65,6 +67,9 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2/time.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
@@ -194,6 +199,48 @@ nav_msgs::msg::Path path;
 nav_msgs::msg::Odometry odomAftMapped;
 geometry_msgs::msg::Quaternion geoQuat;
 geometry_msgs::msg::PoseStamped msg_body_pose;
+
+// ============================================================================
+// 方案2：匹配先验地图（默认关闭）
+//
+// 现状：scan_to_map_enable=true 时本节点在启动时用**第一帧自己的点**建一棵空
+// ikd-tree，之后只拿自己的建图结果做匹配。于是「扫描 vs 自己刚建的地图」是自洽的，
+// 里程计的漂移在 FAST-LIO 内部完全不可观测（它永远觉得自己没漂）。
+//
+// 打开这个模式后，等 map->odom 可用（BEVPlace 首帧定位 / 停靠纠偏定稿之后），
+// 把建图 session 存下来的先验地图 PCD 变换到 **odom 系**后一次性灌进 ikd-tree：
+//     odom ← prior_map_in_map × (odom ← map)
+// 此后每一帧扫描都是拿先验地图做匹配，odom 因此被钉在地图上、不再自由漂移。
+//
+// 为什么用 map->odom 而不是写死外参：本节点世界系是 odom（TF 链 odom→base→…），
+// 而 PCD 在 map 系；两者的桥就是 map->odom 这个实时 TF。所以不需要手填初始位姿，
+// 也不需要改 TF 架构。
+//
+// 为什么默认关闭：这把「定位」和「可能出错的初始 map->odom」耦合起来了。现在
+// map->odom 错了只会让地图层歪一点，后面还能纠回来；一旦 odom 被钉在先验地图上，
+// 错误的初始位姿会把里程计一起拖走，且更难恢复。另外先验地图灌进来之后
+// ikd-tree 的内存/CPU 占用会明显上升（Jetson 上曾因内存不足杀过雷达驱动）。
+// 必须先小车实测确认收敛再考虑默认开。
+// ============================================================================
+bool   prior_map_enable = false;
+std::string prior_map_pcd_path = "";
+std::string prior_map_map_frame = "map";
+std::string prior_map_odom_frame = "odom";
+double prior_map_leaf_size = 0.4;
+double prior_map_max_radius_m = 60.0;
+double prior_map_anchor_delay_sec = 60.0;
+// 先验地图整体沿 map z 的平移（m）。建图 session 的地图原点不在floors上：这个 session
+// 的 leveling_report.txt 记录「地面在原始世界系 y=-1.769」，而地图系 map_z = 原始 y，
+// 也就是地面在 map z≈-1.77 处；实时点云在 odom 里地面 ≈ -0.3~-0.5。
+// FAST-LIO 的点到面残差会自己把这个 z 差收敛掉（代价是 odom 的 z 平移约 -1.3m，
+// 对 2D 导航无影响），填这个参数可以让它一开始就对齐、避免那段收敛过程。
+double prior_map_z_offset_m = 0.0;
+// 先验地图 PCD 体积上限：超了直接拒绝，避免在 Jetson 上把内存吃爆
+// （red_yellow_removed_map.pcd 有 770MB / 2400 万点，不适合直接喂 FAST-LIO）。
+double prior_map_max_file_mb = 300.0;
+bool   prior_map_applied = false;
+std::shared_ptr<tf2_ros::Buffer> prior_map_tf_buffer;
+
 
 shared_ptr<Preprocess> p_pre(new Preprocess());
 shared_ptr<ImuProcess> p_imu(new ImuProcess());
@@ -334,6 +381,172 @@ void lasermap_fov_segment()
     double delete_begin = omp_get_wtime();
     if(cub_needrm.size() > 0) kdtree_delete_counter = ikdtree.Delete_Point_Boxes(cub_needrm);
     kdtree_delete_time = omp_get_wtime() - delete_begin;
+}
+
+// 方案2：把先验地图灌进 ikd-tree（见文件上方 prior_map_* 的说明）。
+// 返回 true 表示这一次真的替换了地图；false 表示还没到时候（等 map->odom）。
+bool try_apply_prior_map()
+{
+    if (!prior_map_enable || prior_map_applied) return false;
+    if (prior_map_pcd_path.empty())
+    {
+        RCLCPP_WARN(rclcpp::get_logger("laser_mapping"),
+            "prior_map.enable=true 但 prior_map.pcd_path 为空：方案2 不生效，保持自建图。");
+        prior_map_applied = true;
+        return false;
+    }
+    if (!prior_map_tf_buffer) return false;
+
+    // 体积闸门：Jetson 内存紧张（曾因内存不足把 rslidar 驱动 OOM 掉），
+    // 770MB / 2400 万点的 red_yellow_removed_map.pcd 直接读进来会顶不住。
+    // 超限就放弃方案2并说明该用哪个文件，而不是硬读然后被 OOM 杀掉。
+    if (prior_map_max_file_mb > 0.0)
+    {
+        std::error_code ec;
+        const auto bytes = std::filesystem::file_size(prior_map_pcd_path, ec);
+        if (!ec)
+        {
+            const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+            if (mb > prior_map_max_file_mb)
+            {
+                RCLCPP_WARN(rclcpp::get_logger("laser_mapping"),
+                    "方案2：先验地图 %s 有 %.1fMB，超过 prior_map.max_file_mb=%.0f，"
+                    "为免 Jetson 内存不足放弃加载、保持自建图。"
+                    "换截过的文件（同 session 的 elevation_cropped_map.pcd 约 75MB/234万点）"
+                    "或调大 max_file_mb。",
+                    prior_map_pcd_path.c_str(), mb, prior_map_max_file_mb);
+                prior_map_applied = true;
+                return false;
+            }
+        }
+    }
+
+    // 限速：找 map->odom 失败时 lookup 会吃掉 timeout，5Hz 点云下不能每帧都试。
+    static double last_attempt_wall = -1.0;
+    const double now_wall = omp_get_wtime();
+    if (now_wall - last_attempt_wall < 1.0) return false;
+    last_attempt_wall = now_wall;
+
+    // 等 map->odom：BEVPlace 首帧定位（或停靠纠偏定稿）之后才有。
+    geometry_msgs::msg::TransformStamped tf_msg;
+    try
+    {
+        tf_msg = prior_map_tf_buffer->lookupTransform(
+            prior_map_odom_frame, prior_map_map_frame, tf2::TimePointZero,
+            tf2::durationFromSec(0.2));
+    }
+    catch (const tf2::TransformException &)
+    {
+        return false;
+    }
+
+    const double t_begin = omp_get_wtime();
+    pcl::PointCloud<pcl::PointXYZ>::Ptr raw(new pcl::PointCloud<pcl::PointXYZ>);
+    if (pcl::io::loadPCDFile<pcl::PointXYZ>(prior_map_pcd_path, *raw) != 0)
+    {
+        RCLCPP_ERROR(rclcpp::get_logger("laser_mapping"),
+            "方案2：读取先验地图失败 %s，保持自建图。", prior_map_pcd_path.c_str());
+        prior_map_applied = true;
+        return false;
+    }
+
+    const auto & t = tf_msg.transform.translation;
+    const auto & q = tf_msg.transform.rotation;
+    Eigen::Quaterniond q_map_odom(q.w, q.x, q.y, q.z);
+    q_map_odom.normalize();
+    const Eigen::Matrix3d R_map_odom = q_map_odom.toRotationMatrix();
+    const Eigen::Vector3d t_map_odom(t.x, t.y, t.z);
+    // 本节点世界系是 odom，需要的是 odom ← map。
+    const Eigen::Matrix3d R_odom_map = R_map_odom.transpose();
+    const Eigen::Vector3d t_odom_map = -R_odom_map * t_map_odom;
+
+    const Eigen::Vector3d center(state_point.pos(0), state_point.pos(1), state_point.pos(2));
+    const double leaf = prior_map_leaf_size > 0.05 ? prior_map_leaf_size : 0.4;
+    const double radius2 = prior_map_max_radius_m * prior_map_max_radius_m;
+
+    // 体素降采样（手写，避免再依赖 PCL 的另一种点型）：key = 整数体素坐标。
+    struct VoxelKey
+    {
+        int x, y, z;
+        bool operator==(const VoxelKey & o) const { return x == o.x && y == o.y && z == o.z; }
+    };
+    struct VoxelHash
+    {
+        size_t operator()(const VoxelKey & k) const
+        {
+            return (static_cast<size_t>(k.x) * 73856093u) ^
+                   (static_cast<size_t>(k.y) * 19349663u) ^
+                   (static_cast<size_t>(k.z) * 83492791u);
+        }
+    };
+    std::unordered_map<VoxelKey, Eigen::Vector3d, VoxelHash> voxels;
+    voxels.reserve(raw->size() / 2 + 1);
+    size_t skipped_nan = 0, skipped_far = 0;
+    for (const auto & p : raw->points)
+    {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        {
+            ++skipped_nan;
+            continue;
+        }
+        // 轴线约定：PCD 世界系（Z 朝前 / X 朝右 / Y 朝上）→ REP-103 map 系。
+        // 必须与 verifier 载入同一个 PCD 时用的 source_forward_axis=z(-)、
+        // source_left_axis=x(-)、source_up_axis=y(+) 保持一致。
+        const Eigen::Vector3d p_map(-p.z, -p.x, p.y);
+        // z_offset_m：地图系地面与 odom 系地面的高度差补偿（odom 重力对齐，z 朝上，
+        // 所以只在 odom 的 z 上加）。本 session 地面在 map z≈-1.77，实时点云地面在
+        // odom z≈-0.3~-0.5，不补的话首帧要等点到面残差把 ~1.3m 的 z 差收敛掉。
+        Eigen::Vector3d p_odom = R_odom_map * p_map + t_odom_map;
+        p_odom.z() += prior_map_z_offset_m;
+        if ((p_odom - center).squaredNorm() > radius2)
+        {
+            ++skipped_far;
+            continue;
+        }
+        const VoxelKey key{
+            static_cast<int>(std::floor(p_odom.x() / leaf)),
+            static_cast<int>(std::floor(p_odom.y() / leaf)),
+            static_cast<int>(std::floor(p_odom.z() / leaf))};
+        voxels.emplace(key, p_odom);
+    }
+    if (voxels.size() < 1000)
+    {
+        RCLCPP_WARN(rclcpp::get_logger("laser_mapping"),
+            "方案2：先验地图在当前位置 %.0fm 内只剩 %zu 个点（PCD 共 %zu 点，NaN %zu），"
+            "可能 map->odom 还不对或 PCD 路径/轴线不对，放弃替换、保持自建图。",
+            prior_map_max_radius_m, voxels.size(), raw->size(), skipped_nan);
+        prior_map_applied = true;
+        return false;
+    }
+
+    PointVector prior_points;
+    prior_points.reserve(voxels.size());
+    for (const auto & kv : voxels)
+    {
+        PointType pt;
+        pt.x = static_cast<float>(kv.second.x());
+        pt.y = static_cast<float>(kv.second.y());
+        pt.z = static_cast<float>(kv.second.z());
+        pt.intensity = 0.0f;
+        prior_points.push_back(pt);
+    }
+
+    // 替换 ikd-tree：Build() 内部会先释放旧节点，不需要手动析构。
+    ikdtree.set_downsample_param(filter_size_map_min);
+    ikdtree.Build(prior_points);
+    // FOV 立方体复位：否则首帧 lasermap_fov_segment 会按旧中心删掉一大块先验地图。
+    Localmap_Initialized = false;
+    prior_map_applied = true;
+
+    const double elapsed = omp_get_wtime() - t_begin;
+    RCLCPP_INFO(rclcpp::get_logger("laser_mapping"),
+        "方案2 已启用：先验地图 %.0fm 半径内 %zu 点（PCD %zu，NaN %zu，超范围 %zu，"
+        "leaf=%.2fm，z_offset=%.2fm），map->odom=xy(%.3f,%.3f) yaw=%.2fdeg，"
+        "建树耗时 %.2fs，ikdtree=%d 点",
+        prior_map_max_radius_m, prior_points.size(), raw->size(), skipped_nan, skipped_far,
+        leaf, prior_map_z_offset_m, t_map_odom.x(), t_map_odom.y(),
+        std::atan2(R_map_odom(1, 0), R_map_odom(0, 0)) * 180.0 / M_PI, elapsed, ikdtree.size());
+    return true;
 }
 
 void clear_lidar_buffer_locked()
@@ -1160,6 +1373,7 @@ public:
         this->declare_parameter<int>("preprocess.scan_rate", 10);
         this->declare_parameter<int>("point_filter_num", 2);
         this->declare_parameter<bool>("feature_extract_enable", false);
+        this->declare_parameter<bool>("scan_to_map_enable", true);
         this->declare_parameter<bool>("runtime_pos_log_enable", false);
         this->declare_parameter<bool>("diagnostics.internal_timing_log_enable", false);
         this->declare_parameter<string>("diagnostics.internal_timing_log_path", "mapping_sessions/fastlio_internal_timing.csv");
@@ -1188,6 +1402,16 @@ public:
         this->declare_parameter<double>("diagnostics.lidar_preprocess_stale_behind_imu_ms", 0.0);
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
+        // 方案2：匹配先验地图（默认关闭，见 try_apply_prior_map 的说明）。
+        this->declare_parameter<bool>("prior_map.enable", false);
+        this->declare_parameter<string>("prior_map.pcd_path", "");
+        this->declare_parameter<string>("prior_map.map_frame", "map");
+        this->declare_parameter<string>("prior_map.odom_frame", "odom");
+        this->declare_parameter<double>("prior_map.leaf_size", 0.4);
+        this->declare_parameter<double>("prior_map.max_radius_m", 60.0);
+        this->declare_parameter<double>("prior_map.anchor_delay_sec", 60.0);
+        this->declare_parameter<double>("prior_map.z_offset_m", 0.0);
+        this->declare_parameter<double>("prior_map.max_file_mb", 300.0);
         this->declare_parameter<int>("pcd_save.interval", -1);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
@@ -1223,6 +1447,7 @@ public:
         this->get_parameter_or<int>("preprocess.scan_rate", p_pre->SCAN_RATE, 10);
         this->get_parameter_or<int>("point_filter_num", p_pre->point_filter_num, 2);
         this->get_parameter_or<bool>("feature_extract_enable", p_pre->feature_enabled, false);
+        this->get_parameter_or<bool>("scan_to_map_enable", scan_to_map_enable_, true);
         this->get_parameter_or<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
         this->get_parameter_or<bool>("diagnostics.internal_timing_log_enable", internal_timing_log_enable_, false);
         this->get_parameter_or<string>("diagnostics.internal_timing_log_path", internal_timing_log_path_, "mapping_sessions/fastlio_internal_timing.csv");
@@ -1267,6 +1492,28 @@ public:
         lidar_preprocess_stale_behind_imu_ms = std::max(0.0, lidar_preprocess_stale_behind_imu_ms);
         this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
+        this->get_parameter_or<bool>("prior_map.enable", prior_map_enable, false);
+        this->get_parameter_or<string>("prior_map.pcd_path", prior_map_pcd_path, "");
+        this->get_parameter_or<string>("prior_map.map_frame", prior_map_map_frame, "map");
+        this->get_parameter_or<string>("prior_map.odom_frame", prior_map_odom_frame, "odom");
+        this->get_parameter_or<double>("prior_map.leaf_size", prior_map_leaf_size, 0.4);
+        this->get_parameter_or<double>("prior_map.max_radius_m", prior_map_max_radius_m, 60.0);
+        this->get_parameter_or<double>("prior_map.anchor_delay_sec", prior_map_anchor_delay_sec, 60.0);
+        this->get_parameter_or<double>("prior_map.z_offset_m", prior_map_z_offset_m, 0.0);
+        this->get_parameter_or<double>("prior_map.max_file_mb", prior_map_max_file_mb, 300.0);
+        if (prior_map_enable)
+        {
+            // TF 监听器：只在开启方案2 时创建，避免默认路径多一个订阅。
+            prior_map_tf_buffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
+            prior_map_tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*prior_map_tf_buffer);
+            RCLCPP_INFO(this->get_logger(),
+                "方案2 已配置：先验地图=%s frame=%s->%s leaf=%.2fm radius=%.0fm delay=%.0fs "
+                "z_offset=%.2fm max_file=%.0fMB",
+                prior_map_pcd_path.c_str(), prior_map_map_frame.c_str(),
+                prior_map_odom_frame.c_str(), prior_map_leaf_size,
+                prior_map_max_radius_m, prior_map_anchor_delay_sec,
+                prior_map_z_offset_m, prior_map_max_file_mb);
+        }
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
@@ -1698,8 +1945,33 @@ private:
                 return;
             }
 
+            /*** 导航减负：scan_to_map_enable=false 时只去畸变+发 body 点云，跳过 match_solve/建图/odom。 ***/
+            if (!scan_to_map_enable_)
+            {
+                downSizeFilterSurf.setInputCloud(feats_undistort);
+                downSizeFilterSurf.filter(*feats_down_body);
+                publish_frame_body(pubLaserCloudFull_body_);
+                const double t_done = omp_get_wtime();
+                const double latency_ms = current_lidar_receive_wall_time > 0.0 ?
+                    (t_done - current_lidar_receive_wall_time) * 1000.0 : std::numeric_limits<double>::quiet_NaN();
+                write_internal_timing(
+                    "undistort_only", true, before_sync, after_sync, timer_wall_sec,
+                    Measures.lidar_beg_time, Measures.lidar_end_time, lidar_period_sec,
+                    latency_ms, (t0 - current_lidar_receive_wall_time) * 1000.0,
+                    (t_imu_done - t0) * 1000.0, (t_done - t_imu_done) * 1000.0, 0.0, 0.0, 0.0,
+                    (t_done - t0) * 1000.0, feats_undistort->points.size(),
+                    feats_down_body->points.size(), -1, ikdtree.size(), -1);
+                return;
+            }
+
             flg_EKF_inited = (Measures.lidar_beg_time - first_lidar_time) < INIT_TIME ? \
                             false : true;
+            /*** 方案2：到点后用先验地图替换自建 ikd-tree（默认关闭） ***/
+            if (prior_map_enable && !prior_map_applied &&
+                (Measures.lidar_beg_time - first_lidar_time) >= prior_map_anchor_delay_sec)
+            {
+                try_apply_prior_map();
+            }
             /*** Segment the map in lidar FOV ***/
             lasermap_fov_segment();
 
@@ -1895,6 +2167,8 @@ private:
     rclcpp::CallbackGroup::SharedPtr map_timer_callback_group_;
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+    // 方案2 用：读 map->odom。只在 prior_map.enable=true 时创建。
+    std::shared_ptr<tf2_ros::TransformListener> prior_map_tf_listener_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
@@ -1912,6 +2186,8 @@ private:
     int internal_timing_print_interval_ = 50;
     bool mapping_quality_publish_enable_ = true;
     string mapping_quality_topic_ = "/fastlio/mapping_quality";
+    // 导航减负：false 时跳过 scan-to-map 匹配(match_solve)、建图与 odom，只去畸变+发 body 点云。
+    bool scan_to_map_enable_ = true;
     uint64_t internal_timing_row_ = 0;
     double prev_internal_lidar_beg_time_ = std::numeric_limits<double>::quiet_NaN();
     ofstream fout_internal_timing_;

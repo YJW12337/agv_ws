@@ -33,6 +33,7 @@ find_package(PCL REQUIRED COMPONENTS common io filters kdtree registration featu
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/StartSelected.srv"
+  "srv/JoinPaths.srv"
   DEPENDENCIES std_msgs
 )
 
@@ -131,6 +132,18 @@ ament_target_dependencies(local_obstacle_cloud_filter_node
   tf2_ros
 )
 
+add_executable(cmd_vel_safety_stop_node src/cmd_vel_safety_stop_node.cpp)
+target_link_libraries(cmd_vel_safety_stop_node
+  Eigen3::Eigen
+)
+ament_target_dependencies(cmd_vel_safety_stop_node
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  tf2
+  tf2_ros
+)
+
 add_executable(bevplace_registration_verifier_node src/bevplace_registration_verifier_node.cpp)
 target_include_directories(bevplace_registration_verifier_node PRIVATE ${PCL_INCLUDE_DIRS})
 target_link_libraries(bevplace_registration_verifier_node
@@ -207,6 +220,7 @@ install(TARGETS
   keyframe_marker_node
   fastlio_odom_to_base_node
   local_obstacle_cloud_filter_node
+  cmd_vel_safety_stop_node
   bevplace_registration_verifier_node
   raycast_occupancy_grid_node
   path_recorder_node
@@ -224,7 +238,14 @@ install(PROGRAMS
   scripts/bevplace_prepare_dataset.py
   scripts/bevplace_retrieval_eval.py
   scripts/path_loader.py
+  scripts/publish_route_for_rviz.py
+  scripts/path_joiner_node.py
+  scripts/path_to_dock_points.py
+  scripts/map_path_editor.py
   scripts/imu_republish_node.py
+  scripts/column_anchor_check_node.py
+  scripts/raw_rslidar_to_ros_cloud.py
+  scripts/system_memory_watchdog.py
   scripts/rviz2_gl3plus_wrapper.sh
   DESTINATION lib/${PROJECT_NAME}
 )

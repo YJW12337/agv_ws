@@ -32,7 +32,9 @@ def generate_launch_description():
     rviz_config = get_package_share_directory('rslidar_sdk') + '/rviz/rviz2.rviz'
 
     return LaunchDescription([
-        Node(namespace='rslidar_sdk', package='rslidar_sdk', executable='rslidar_sdk_node', output='screen'),
+        # MALLOC_*：让每帧 2.2MB 的点云缓冲走 mmap 并在释放后归还内核，见 rsairy_mapping.launch.py。
+        Node(namespace='rslidar_sdk', package='rslidar_sdk', executable='rslidar_sdk_node', output='screen',
+             additional_env={'MALLOC_MMAP_THRESHOLD_': '131072', 'MALLOC_TRIM_THRESHOLD_': '131072', 'MALLOC_ARENA_MAX': '2'}),
         Node(namespace='rviz2', package='rviz2', executable='rviz2', arguments=['-d', rviz_config])
     ])
 

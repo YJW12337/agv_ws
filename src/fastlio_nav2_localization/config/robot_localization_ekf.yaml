@@ -1,12 +1,14 @@
-# robot_localization EKF：纯 2D，只融合轮速 /odom（2D twist），不考虑坡道（roll/pitch/z）。
+# robot_localization EKF：纯 2D，融合轮速 /odom + 雷达 IMU 的 yaw 角速度。
 #
-# 目标：输出 x/y/yaw 的 odom->base_footprint。yaw 只看轮速 odom（带 yaw 死区，抑制
-#       左右轮不平衡的假 yaw）；不融合 IMU（不需要坡道姿态）。
-# map->odom 仍由 BEVPlace/TEASER 修正（平面、负责绝对 x/y/yaw 兜底），这里不动。
+# 目标：输出 x/y/yaw 的 odom->base_footprint，重点是用陀螺仪校正轮速 yaw 的转弯滑移。
+# map->odom 仍由 BEVPlace/TEASER 修正（平面、绝对 x/y/yaw 兜底），这里不动。
 #
 # 输入约定：
 #   odom0 = serial_connect 的 /odom，用 twist 的 vx(前向速度) + vyaw(yaw 角速度，已带
-#           死区)；yaw 只看轮速。
+#           死区)；vx 提供位置/前进速度，vyaw 作为直行时的航向锚（直行时陀螺被运动门控清零）。
+#   imu0  = imu_republish_node 的 /imu/data，只用 vyaw（yaw 角速度）：轴已转 REP-103、
+#           已减陀螺零偏、且运动门控只在有转向指令时放行。转弯时陀螺比轮速差稳（不打滑），
+#           EKF 用较低协方差信任它，从而压制轮速差在转弯时累积的假 yaw。
 
 ekf_filter_node:
   ros__parameters:
@@ -15,7 +17,6 @@ ekf_filter_node:
     frequency: 20.0
 
     # 二维模式：只估计 x/y/yaw，roll/pitch/z 不考虑（不需要坡道姿态）。
-    # yaw 只由轮速 vyaw 积分，避开三维四元数 roll/pitch→yaw 的耦合泄漏。
     two_d_mode: true
 
     map_frame: map
@@ -29,13 +30,24 @@ ekf_filter_node:
     # ---- 轮速 odom（速度输入）----
     odom0: /odom
     # [x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az]
-    # 开 vx + vyaw：轮速提供前进速度（距离/位置）+ yaw 角速度（已带死区，yaw 只看轮速）。
+    # 开 vx + vyaw：轮速提供前进速度 + yaw 角速度（直行时 yaw 被陀螺门控清零，轮速 vyaw≈0 锚定航向）。
     odom0_config: [false, false, false, false, false, false,
                    true,  false, false, false, false, true,
                    false, false, false]
     odom0_differential: false
     odom0_relative: false
     odom0_queue_size: 10
+
+    # ---- 雷达 IMU（yaw 角速度输入）----
+    imu0: /imu/data
+    # 只开 vyaw：转弯时用陀螺仪 yaw 角速度校正轮速差打滑导致的假 yaw。
+    imu0_config: [false, false, false, false, false, false,
+                  false, false, false, false, false, true,
+                  false, false, false]
+    imu0_differential: false
+    imu0_relative: false
+    imu0_remove_gravitational_acceleration: false
+    imu0_queue_size: 10
 
     # 真实机器人，使用系统时钟。
     use_sim_time: false

@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -473,6 +474,7 @@ public:
 
     voxel_size_xy_ = declare_parameter<double>("voxel_size_xy", 0.10);
     voxel_size_z_ = declare_parameter<double>("voxel_size_z", 0.10);
+    output_dedup_leaf_size_ = declare_parameter<double>("output_dedup_leaf_size", 0.05);
     object_min_height_ = declare_parameter<double>("object_min_height", 0.05);
     object_max_height_ = declare_parameter<double>("object_max_height", 2.50);
     min_points_per_voxel_ = declare_parameter<int>("min_points_per_voxel", 3);
@@ -617,6 +619,9 @@ private:
     }
     if (voxel_size_xy_ <= 0.0 || voxel_size_z_ <= 0.0) {
       throw std::runtime_error("voxel sizes must be positive");
+    }
+    if (output_dedup_leaf_size_ <= 0.0) {
+      throw std::runtime_error("output_dedup_leaf_size must be positive");
     }
     if (object_max_height_ <= object_min_height_) {
       throw std::runtime_error("object_max_height must be greater than object_min_height");
@@ -907,6 +912,22 @@ private:
       static_cast<int>(std::floor(point.x() / leaf_for_axis(0))),
       static_cast<int>(std::floor(point.y() / leaf_for_axis(1))),
       static_cast<int>(std::floor(point.z() / leaf_for_axis(2)))};
+  }
+
+  // 输出体素去重：每 output_dedup_leaf_size 只保留一个点，把输出点云大小封住。
+  // 下游 BEVPlace 会把全局图抽稀到 0.3m，这里 0.05m 已远超所需，去重不损失可用信息。
+  // 输出点已在世界/地图坐标，三轴统一用同一尺寸即可。
+  VoxelKey output_voxel_key(const Point & point) const
+  {
+    return {
+      static_cast<int>(std::floor(static_cast<double>(point.x) / output_dedup_leaf_size_)),
+      static_cast<int>(std::floor(static_cast<double>(point.y) / output_dedup_leaf_size_)),
+      static_cast<int>(std::floor(static_cast<double>(point.z) / output_dedup_leaf_size_))};
+  }
+
+  bool dedup_emit(const Point & point, std::unordered_set<VoxelKey, VoxelKeyHash> * seen) const
+  {
+    return seen->emplace(output_voxel_key(point)).second;
   }
 
   Point voxel_center(const VoxelKey & key) const
@@ -2179,10 +2200,15 @@ private:
     }
 
     ColorCloud colored_cloud;
+    std::unordered_set<VoxelKey, VoxelKeyHash> seen;
     for (const auto & pose : poses) {
       const auto cloud = load_filtered_keyframe(pose, nullptr);
       for (const auto & point : cloud.points) {
-        colored_cloud.push_back(make_colored_point(point, classify_point_for_debug(point, ground_map, global_ground, classified)));
+        if (!dedup_emit(point, &seen)) {
+          continue;
+        }
+        colored_cloud.push_back(
+          make_colored_point(point, classify_point_for_debug(point, ground_map, global_ground, classified)));
       }
     }
     colored_cloud.width = static_cast<std::uint32_t>(colored_cloud.size());
@@ -2337,12 +2363,16 @@ private:
     }
 
     Cloud kept_cloud;
+    std::unordered_set<VoxelKey, VoxelKeyHash> seen;
     std::size_t removed_points = 0;
     for (const auto & pose : poses) {
       const auto cloud = load_filtered_keyframe(pose, nullptr);
       for (const auto & point : cloud.points) {
         if (is_red_or_yellow_candidate_point(point, ground_map, global_ground, classified)) {
           ++removed_points;
+          continue;
+        }
+        if (!dedup_emit(point, &seen)) {
           continue;
         }
         kept_cloud.push_back(point);
@@ -2371,16 +2401,24 @@ private:
   {
     Cloud static_cloud;
     Cloud dynamic_cloud;
+    std::unordered_set<VoxelKey, VoxelKeyHash> static_seen;
+    std::unordered_set<VoxelKey, VoxelKeyHash> dynamic_seen;
 
     for (std::size_t frame_order = 0; frame_order < poses.size(); ++frame_order) {
       const auto cloud = load_filtered_keyframe(poses[frame_order], nullptr);
       for (const auto & point : cloud.points) {
         if (is_dynamic_point(point, ground_map, global_ground, classified)) {
+          if (!dedup_emit(point, &dynamic_seen)) {
+            continue;
+          }
           dynamic_cloud.push_back(point);
           if (stats) {
             ++stats->dynamic_points;
           }
         } else {
+          if (!dedup_emit(point, &static_seen)) {
+            continue;
+          }
           static_cloud.push_back(point);
           if (stats) {
             ++stats->static_points;
@@ -2663,6 +2701,7 @@ private:
 
   double voxel_size_xy_{0.10};
   double voxel_size_z_{0.10};
+  double output_dedup_leaf_size_{0.05};
   double object_min_height_{0.05};
   double object_max_height_{2.50};
   int min_points_per_voxel_{3};

@@ -1137,8 +1137,17 @@ public:
     localization_subscription_options.callback_group = localization_callback_group_;
     rclcpp::SubscriptionOptions cloud_subscription_options;
     cloud_subscription_options.callback_group = cloud_callback_group_;
+    // 订阅端必须与发布端可靠性一致：/cloud_registered_imu、/rslidar_points 是 RELIABLE，
+    // 而 raw_rslidar_to_ros_cloud.py 的 /cloud_registered_imu_raw 是 BEST_EFFORT。
+    // 「BEST_EFFORT 发布 + RELIABLE 订阅」在 ROS2 里不会建立连接，会表现为点云回调永不触发。
+    rclcpp::QoS cloud_qos{rclcpp::KeepLast(10)};
+    if (cloud_qos_reliable_) {
+      cloud_qos.reliable();
+    } else {
+      cloud_qos.best_effort();
+    }
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-      pointcloud_topic_, rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
+      pointcloud_topic_, cloud_qos,
       std::bind(&TeaserFeatureRelocalizationNode::cloud_callback, this, std::placeholders::_1),
       cloud_subscription_options);
     if (enable_motion_gate_) {
@@ -1180,9 +1189,11 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "TEASER定位节点已启动：keyframes=%zu map_points=%zu top_k=%d motion_gate=%s",
+      "TEASER定位节点已启动：keyframes=%zu map_points=%zu top_k=%d motion_gate=%s "
+      "cloud=%s(%s)",
       descriptors_.size(), global_map_ ? global_map_->size() : 0, top_k_candidates_,
-      enable_motion_gate_ ? motion_odom_topic_.c_str() : "disabled");
+      enable_motion_gate_ ? motion_odom_topic_.c_str() : "disabled",
+      pointcloud_topic_.c_str(), cloud_qos_reliable_ ? "reliable" : "best_effort");
     if (enable_initial_global_search_) {
       publish_status("auto_localization_started mode=INITIAL_GLOBAL");
     } else {
@@ -1204,6 +1215,10 @@ private:
     poses_file_ = declare_parameter<std::string>("poses_file", "poses_optimized.txt");
     global_map_pcd_ = declare_parameter<std::string>("global_map_pcd", "red_yellow_removed_map.pcd");
     pointcloud_topic_ = declare_parameter<std::string>("pointcloud_topic", "/cloud_registered_imu");
+    // 点云订阅 QoS：true=RELIABLE，适配 /cloud_registered_imu、/rslidar_points；
+    // false=BEST_EFFORT，适配 raw_rslidar_to_ros_cloud.py 的 /cloud_registered_imu_raw。
+    // BEST_EFFORT 订阅端也能接收 RELIABLE 发布端，所以改用 raw 点云时设 false 是安全的。
+    cloud_qos_reliable_ = declare_parameter<bool>("cloud_qos_reliable", true);
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
@@ -3651,6 +3666,7 @@ private:
   std::string poses_file_{"poses_optimized.txt"};
   std::string global_map_pcd_{"red_yellow_removed_map.pcd"};
   std::string pointcloud_topic_;
+  bool cloud_qos_reliable_{true};
   std::string map_frame_{"map"};
   std::string odom_frame_{"odom"};
   std::string base_frame_{"base_link"};

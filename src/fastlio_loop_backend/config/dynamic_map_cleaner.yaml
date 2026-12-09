@@ -53,6 +53,10 @@ dynamic_map_cleaner_node:
     # 动态判断只作用于离地物体层，地面点默认保留。
     voxel_size_xy: 0.10
     voxel_size_z: 0.10
+    # 输出点云体素去重尺寸：每个 voxel 只留一个点，把静态图/调试图/红黄剔除图的内存
+    # 峰值从「全部关键帧点数」封到「已占用体素数」。下游 BEVPlace 会把全局图抽稀到 0.3m，
+    # 这里 0.05m 已远超所需；内存仍不够时再上调到 0.1。
+    output_dedup_leaf_size: 0.05
     object_min_height: 0.05
     object_max_height: 2.50
     min_points_per_voxel: 3

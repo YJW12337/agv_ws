@@ -7,6 +7,9 @@ teaser_feature_relocalization_node:
 
     # 原始 RSAIRY 点云模式：直接订阅 rslidar_sdk 输出，不再经过 FAST-LIO 点云。
     pointcloud_topic: /rslidar_points
+    # rslidar_sdk 现在以 BEST_EFFORT 发布点云（ros_cloud_qos_reliable: false），
+    # 订阅端必须同为 BEST_EFFORT 才能连上；RELIABLE 订阅端还会反压驱动的发布线程。
+    cloud_qos_reliable: false
     map_frame: map
     odom_frame: odom
     base_frame: base_link

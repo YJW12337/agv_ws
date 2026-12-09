@@ -6,6 +6,10 @@ teaser_feature_relocalization_node:
     global_map_pcd: red_yellow_removed_map.pcd
 
     pointcloud_topic: /cloud_registered_imu
+    # 点云订阅可靠性。true 适配 /cloud_registered_imu、/rslidar_points 等 RELIABLE 发布端；
+    # 若 pointcloud_topic 改成 raw_rslidar_to_ros_cloud.py 的 /cloud_registered_imu_raw
+    # （BEST_EFFORT 发布），必须设 false，否则 RELIABLE 订阅端连不上、点云回调永不触发。
+    cloud_qos_reliable: true
     map_frame: map
     odom_frame: odom
     base_frame: base_link

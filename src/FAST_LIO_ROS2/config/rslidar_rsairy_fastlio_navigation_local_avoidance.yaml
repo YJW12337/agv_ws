@@ -35,7 +35,18 @@ lidar:
       ros_send_packet_topic: /rslidar_packets
       ros_send_imu_data_topic: /rslidar_imu_data
       ros_send_point_cloud_topic: /rslidar_points
-      ros_queue_length: 100
+      # 点云是 83k 点 × 26B ≈ 2.2MB/帧。实测本机雷达 10Hz（单帧 100ms）；
+      # 之前话题上只看到 5Hz 是发布线程被 RELIABLE 订阅端拖到 ~200ms/帧的结果。
+      # 深度只保留最近 3 帧：发布端/订阅端任一侧变慢时，旧帧应被丢弃而不是排队，
+      # 否则队列会永久填满、点云内容滞后 1.6~2.1s。
+      ros_queue_length: 3
+      # 发布端 BEST_EFFORT：任何订阅者（推理、可视化、TEASER）慢或干脆是 RELIABLE，
+      # 都拖不住发布线程；慢的一方丢旧帧，雷达侧永远按原生 10Hz 走。
+      # 配套要求：所有订阅者必须也用 BEST_EFFORT（RELIABLE 订阅端与非可靠发布端不兼容）。
+      ros_cloud_qos_reliable: false
       ros_imu_queue_length: 20
       ros_imu_qos_reliable: false
       ros_imu_timing_log_enable: false
+      # 每秒一行点云发布自诊断：rss/data 占用、sent/dropped 帧率、单帧发布耗时、积压队列长度。
+      # 用于回答「驱动内存为什么涨、点云为什么滞后」，排查时可关掉（改成 false）。
+      ros_cloud_diag_log_enable: true

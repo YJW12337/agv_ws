@@ -35,7 +35,14 @@ imu_republish_node:
     gyro_scale: 1.046
 
     # yaw 陀螺零偏（rad/s）：静置采样 angular_velocity.z 均值填这里（用 scripts/gyro_bias_sampler.py）。
-    gyro_bias_z: -0.004804
+    # 2026-11-16 两轮静置采样（/rslidar_imu_calibrated 的 angular_velocity.y）：
+    #   ① 车热机后 120s：残余 −0.000425 rad/s（−0.0243°/s），bias −0.004804 → −0.005229
+    #   ② 重启后新一轮 130s：残余 +0.000288 rad/s（+0.0165°/s）→ 再累加，定稿 −0.004941
+    # 两次之间原始零偏漂了 ~0.017°/s，说明这是 MEMS 陀螺的热漂：固定补偿只能做到这个量级，
+    # 别再往下追（|残余| ≤ 0.005~0.01°/s 就够，剩下的交给行进中纠偏）。
+    # 注意 /rslidar_imu_calibrated 已经减过本参数，所以采样值要【加】到现值，不是替换。
+    # 采样要在实际工作温度下（跑 10 分钟以后）做，冷机采的值热机后就不准了。
+    gyro_bias_z: -0.005870
 
     # 补发的协方差（rslidar 未提供）。
     gyro_cov: 0.01
@@ -55,3 +62,17 @@ imu_republish_node:
     enable_motion_gate: true
     motion_angular_threshold: 0.03
     cmd_vel_topic: /cmd_vel
+
+    # ---- 方案1：给 FAST-LIO 的第二路 IMU ----
+    # 背景：FAST-LIO 直接读 /rslidar_imu_data，上面这些轴映射 / gyro_scale / gyro_bias_z
+    # 它一概看不到。实测每轮导航它的 map->odom 航向都被纠正 +2.0~2.4°（四次全同号，
+    # 系统性），和 0.275°/s 零偏的量级对得上。这里多发一路「轴序、时间戳、加速度单位
+    #（仍为 g）都不变、只减了零偏/乘了刻度」的 IMU，把 FAST-LIO 的 common.imu_topic
+    # 指过来即可，extrinsic_R / extrinsic_T 不用改。
+    #
+    # 这一路刻意不做运动门控、不用系统时间、不发 orientation——它和 /imu/data 的用途
+    # 完全不同，不能共用同一份输出（详见脚本里的注释）。
+    publish_raw_axes: true
+    raw_axes_topic: /rslidar_imu_calibrated
+    # 空 = 沿用输入帧名（rslidar 原始的 IMU 帧）。FAST-LIO 不查 TF，填不填都不影响。
+    raw_axes_frame: ""

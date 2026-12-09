@@ -35,6 +35,9 @@ def generate_launch_description():
     default_local_obstacle_filter_config = os.path.join(
         share_dir, "config", "local_obstacle_cloud_filter.yaml"
     )
+    default_cmd_vel_safety_stop_config = os.path.join(
+        share_dir, "config", "cmd_vel_safety_stop.yaml"
+    )
     default_teaser_config = os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml")
     # 默认使用差速小车的 Smac Lattice；保留 nav2_teaser_params.yaml 供需要 Navfn 回退时显式指定。
     default_nav2_params = os.path.join(share_dir, "config", "nav2_smac_lattice_diff_params.yaml")
@@ -117,11 +120,17 @@ def generate_launch_description():
     )
     local_obstacle_min_height = LaunchConfiguration("local_obstacle_min_height")
     local_obstacle_max_height = LaunchConfiguration("local_obstacle_max_height")
+    start_cmd_vel_safety_stop = LaunchConfiguration("start_cmd_vel_safety_stop")
+    cmd_vel_safety_stop_config = LaunchConfiguration("cmd_vel_safety_stop_config")
     nav2_tf_wait_timeout_sec = LaunchConfiguration("nav2_tf_wait_timeout_sec")
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     enable_fastlio_runtime_logger = LaunchConfiguration("enable_fastlio_runtime_logger")
     runtime_logger_config = LaunchConfiguration("runtime_logger_config")
+    enable_memory_watchdog = LaunchConfiguration("enable_memory_watchdog")
+    memory_watchdog_rss_limit_action = LaunchConfiguration("memory_watchdog_rss_limit_action")
+    memory_watchdog_rss_limit_mb = LaunchConfiguration("memory_watchdog_rss_limit_mb")
+    memory_watchdog_rss_limit_hard_mb = LaunchConfiguration("memory_watchdog_rss_limit_hard_mb")
     navigation_log_name = LaunchConfiguration("navigation_log_name")
     navigation_log_dir = PathJoinSubstitution([session_dir, "导航log", navigation_log_name])
 
@@ -333,6 +342,20 @@ def generate_launch_description():
         DeclareLaunchArgument("local_obstacle_min_height", default_value="0.45"),
         DeclareLaunchArgument("local_obstacle_max_height", default_value="0.56"),
         DeclareLaunchArgument(
+            "start_cmd_vel_safety_stop",
+            default_value="false",
+            description=(
+                "控制层安全停节点（障碍距离刹线速度）。遇障处理已移到 RPP 控制器内部，"
+                "默认不启动；底盘失联刹车由 turn_on_robot 的 cmd_vel 看门狗负责。"
+                "仅在需要旧行为时设为 true（此时底盘要指向 /cmd_vel_safe）。"
+            ),
+        ),
+        DeclareLaunchArgument(
+            "cmd_vel_safety_stop_config",
+            default_value=default_cmd_vel_safety_stop_config,
+            description="控制层安全停参数文件（硬停/减速距离、话题、机器人帧）。",
+        ),
+        DeclareLaunchArgument(
             "nav2_tf_wait_timeout_sec",
             default_value="60.0",
             description="等待 map/odom->base 完整 TF 链的最长时间；超时后不启动 Nav2 navigation。",
@@ -356,6 +379,37 @@ def generate_launch_description():
             "runtime_logger_config",
             default_value=default_runtime_logger_config,
             description="FAST-LIO runtime logger 参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "enable_memory_watchdog",
+            default_value="true",
+            description="记录系统内存/进程 RSS 到导航log，内存告急时报警（可选硬上限重启）。",
+        ),
+        DeclareLaunchArgument(
+            "memory_watchdog_rss_limit_action",
+            default_value="true",
+            description=(
+                "看门狗是否主动回收超硬上限的进程（默认开启，只对 rss_limit_targets 里的雷达驱动"
+                "生效；驱动声明里已有 respawn，几秒后自愈）。目的：抢在内核 global_oom 随机杀进程前"
+                "把「有泄漏且能自愈」的那个交出去。要看纯观察行为就设 false。"
+            ),
+        ),
+        DeclareLaunchArgument(
+            "memory_watchdog_rss_limit_mb",
+            default_value="1400.0",
+            description=(
+                "内存回收阈值（MB）。只对 rss_limit_targets 里按进程名匹配的进程生效，"
+                "且要「泄漏检测也判定它在持续增长」才动手——避免稳态占用本来就高于该值的进程"
+                "被「回收→重启→又超限」反复折腾。"
+            ),
+        ),
+        DeclareLaunchArgument(
+            "memory_watchdog_rss_limit_hard_mb",
+            default_value="2200.0",
+            description=(
+                "绝对兜底上限（MB），不看泄漏判定。涨到这里已逼近内核 global_oom 的动手区间"
+                "（实测 2.91GB 被杀），再等泄漏窗口攒证据就来不及了。"
+            ),
         ),
         DeclareLaunchArgument(
             "navigation_log_name",
@@ -431,6 +485,39 @@ def generate_launch_description():
                 enable_fastlio_runtime_logger, "'.lower() in ['true', '1']",
             ])),
         ),
+        # 系统内存看门狗：Jetson 7.4GB 内存，雷达驱动/FAST-LIO 涨到几 GB 时内核 OOM
+        # 会挑 RSS 最大的进程杀掉（实测杀掉 rslidar_sdk_node，点云断流 → 定位停摆）。
+        # 每 2s 记录 MemAvailable/swap/各进程 RSS 到 <导航log>/log/system_memory.csv，
+        # 事后看增长曲线定位是谁在漏。
+        # 默认开启「主动回收」：驱动线程里实测到 +324MB/30s 的无界增长（涨到 2.9GB 被内核杀），
+        # 而驱动声明已有 respawn，所以在「涨到 memory_watchdog_rss_limit_mb（默认 1400MB）且
+        # 泄漏检测判定它在涨」或「涨到 memory_watchdog_rss_limit_hard_mb（默认 2200MB）绝对兜底」
+        # 时由看门狗先 SIGTERM 掉它、几秒后自愈，避免内核 global_oom 连带杀掉 map_server /
+        # lifecycle_manager 等关键节点。只报警不处置：memory_watchdog_rss_limit_action:=false。
+        Node(
+            package="fastlio_nav2_localization",
+            executable="system_memory_watchdog.py",
+            name="system_memory_watchdog",
+            output=aux_output,
+            parameters=[
+                {
+                    "output_dir": navigation_log_dir,
+                    "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                    "rss_limit_action": ParameterValue(
+                        memory_watchdog_rss_limit_action, value_type=bool
+                    ),
+                    "rss_limit_mb": ParameterValue(
+                        memory_watchdog_rss_limit_mb, value_type=float
+                    ),
+                    "rss_limit_hard_mb": ParameterValue(
+                        memory_watchdog_rss_limit_hard_mb, value_type=float
+                    ),
+                }
+            ],
+            condition=IfCondition(PythonExpression([
+                "'", enable_memory_watchdog, "'.lower() in ['true', '1']",
+            ])),
+        ),
         Node(
             package="fastlio_nav2_localization",
             executable="fastlio_odom_to_base_node",
@@ -473,6 +560,20 @@ def generate_launch_description():
                 },
             ],
             condition=IfCondition(start_local_obstacle_filter),
+        ),
+        Node(
+            package="fastlio_nav2_localization",
+            executable="cmd_vel_safety_stop_node",
+            name="cmd_vel_safety_stop_node",
+            output=aux_output,
+            parameters=[
+                cmd_vel_safety_stop_config,
+                {
+                    "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                    "robot_frame": base_frame,
+                },
+            ],
+            condition=IfCondition(start_cmd_vel_safety_stop),
         ),
         Node(
             package="fastlio_nav2_localization",

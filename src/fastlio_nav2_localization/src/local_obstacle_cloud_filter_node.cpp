@@ -91,7 +91,7 @@ public:
   LocalObstacleCloudFilterNode()
   : Node("local_obstacle_cloud_filter_node")
   {
-    input_topic_ = declare_parameter<std::string>("input_topic", "/cloud_registered_imu");
+    input_topic_ = declare_parameter<std::string>("input_topic", "/cloud_registered_imu_raw");
     obstacle_topic_ =
       declare_parameter<std::string>("obstacle_topic", "/fastlio_nav2/local_obstacles");
     clearing_topic_ =
@@ -128,10 +128,25 @@ public:
     const auto qos = rclcpp::SensorDataQoS();
     obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(obstacle_topic_, qos);
     clearing_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(clearing_topic_, qos);
-    // 输入大点云走 RELIABLE 避免 UDP 分片丢帧；输出小障碍/清障云保持 SensorDataQoS 兼容 Nav2 订阅。
-    cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-      input_topic_, rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
-      std::bind(&LocalObstacleCloudFilterNode::cloud_callback, this, std::placeholders::_1));
+    // 输入是原始 /rslidar_points 转 ROS 轴后的稳定云，由 raw_rslidar_to_ros_cloud.py 按
+    // BEST_EFFORT 发布，订阅必须同样 BEST_EFFORT（RELIABLE 与 BEST_EFFORT 在 ROS2 里不兼容、
+    // 不会连接）。模式F 下这个 topic 由 fastlio_odom_to_base_node 用 RELIABLE 转发，
+    // RELIABLE 发布 + BEST_EFFORT 订阅仍能连上，保持 BEST_EFFORT 两种上游都兼容。
+    // 输出小障碍/清障云保持 SensorDataQoS 兼容 Nav2 订阅。
+    create_cloud_subscription();
+
+    // ---- 断流看门狗 ----
+    // 2026-10-30 实测过：bridge -> 本节点的点云投递静默停掉 294 s，期间局部代价地图
+    // 只能反复拿最后一帧陈旧点云去 raytrace，每秒刷一条 "Sensor origin ... out of map
+    // bounds ... cannot raytrace"，局部避障事实上已经失效，而本节点日志一片空白，
+    // 完全看不出来。这里主动检测：断流报警 + 超过阈值重建订阅（DDS 读取端假死自愈）。
+    stall_warn_sec_ = declare_parameter<double>("stall_warn_sec", 3.0);
+    stall_resubscribe_sec_ = declare_parameter<double>("stall_resubscribe_sec", 10.0);
+    last_cloud_steady_ = std::chrono::steady_clock::now();
+    start_steady_ = last_cloud_steady_;
+    watchdog_timer_ = create_wall_timer(
+      std::chrono::seconds(1),
+      std::bind(&LocalObstacleCloudFilterNode::check_stream_watchdog, this));
 
     RCLCPP_INFO(
       get_logger(),
@@ -231,6 +246,10 @@ private:
 
   void cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    last_cloud_steady_ = std::chrono::steady_clock::now();
+    got_cloud_ = true;
+    resubscribe_done_ = false;
+
     if (msg->header.frame_id.empty()) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "输入点云 frame_id 为空，已丢弃");
       return;
@@ -363,6 +382,52 @@ private:
       invalid_points, range_rejected, height_rejected, body_rejected);
   }
 
+  void create_cloud_subscription()
+  {
+    cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+      input_topic_, rclcpp::QoS(rclcpp::KeepLast(10)).best_effort(),
+      std::bind(&LocalObstacleCloudFilterNode::cloud_callback, this, std::placeholders::_1));
+  }
+
+  void check_stream_watchdog()
+  {
+    const auto now = std::chrono::steady_clock::now();
+    const double silent_sec = std::chrono::duration<double>(now - last_cloud_steady_).count();
+
+    // 启动阶段雷达驱动要 8~10 s 才出第一帧，这段时间别刷告警。
+    if (!got_cloud_ &&
+      std::chrono::duration<double>(now - start_steady_).count() < stall_resubscribe_sec_)
+    {
+      return;
+    }
+    if (silent_sec < stall_warn_sec_) {
+      if (stall_announced_) {
+        stall_announced_ = false;
+        RCLCPP_INFO(
+          get_logger(), "局部避障点云已恢复：断流 %.1f s 后 %s 重新有消息",
+          last_stall_sec_, input_topic_.c_str());
+      }
+      return;
+    }
+
+    stall_announced_ = true;
+    last_stall_sec_ = silent_sec;
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "局部避障点云断流 %.1f s（%s 无消息）：局部代价地图既不能标记也不能清障，"
+      "Nav2 会一直报 Sensor origin out of map bounds；满 %.0f s 自动重建订阅。",
+      silent_sec, input_topic_.c_str(), stall_resubscribe_sec_);
+
+    if (silent_sec >= stall_resubscribe_sec_ && !resubscribe_done_) {
+      resubscribe_done_ = true;
+      cloud_sub_.reset();
+      create_cloud_subscription();
+      RCLCPP_WARN(
+        get_logger(), "点云已静默 %.1f s，已重建对 %s 的订阅（DDS 读取端假死自愈）",
+        silent_sec, input_topic_.c_str());
+    }
+  }
+
   std::string input_topic_;
   std::string obstacle_topic_;
   std::string clearing_topic_;
@@ -387,6 +452,17 @@ private:
   double robot_body_y_max_{0.42};
   double robot_body_z_min_{-0.30};
   double robot_body_z_max_{0.80};
+
+  // 断流看门狗状态
+  double stall_warn_sec_{3.0};
+  double stall_resubscribe_sec_{10.0};
+  bool got_cloud_{false};
+  bool stall_announced_{false};
+  bool resubscribe_done_{false};
+  double last_stall_sec_{0.0};
+  std::chrono::steady_clock::time_point last_cloud_steady_{};
+  std::chrono::steady_clock::time_point start_steady_{};
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

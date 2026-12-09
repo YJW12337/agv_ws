@@ -76,6 +76,14 @@ int main(int argc, char** argv)
   ros::init(argc, argv, "rslidar_sdk_node", ros::init_options::NoSigintHandler);
 #elif ROS2_FOUND
   rclcpp::init(argc, argv);
+  // rclcpp::init 会用自己默认的处理器覆盖上面 signal(SIGINT, sigHandler)：它收到 SIGINT/SIGTERM
+  // 时只做 context shutdown（发布器立刻失效），并不会打断下面 g_cv.wait() 里的等待，于是进程
+  // **活着却再也不发布任何数据，而且永不退出** —— launch 的 respawn 等不到它退出，也就不会把
+  // 它拉起来，点云话题从此永久断掉（现场症状：BEVPlace 一直报 cloud_stall，重启整轮才恢复）。
+  // 实测系统内存看门狗在驱动涨到 1400MB 时发的 SIGTERM 就是这么泄漏点云的：日志里
+  // `[rclcpp]: signal_handler(SIGINT/SIGTERM)` 之后 RSS 冻结在 1412MB，点云与 IMU 同时归零。
+  // 注册 on_shutdown 回调把等待唤醒，让 SIGINT/SIGTERM 都能走到正常退出（再由 respawn 拉起）。
+  rclcpp::on_shutdown([]() { g_cv.notify_all(); });
 #endif
 
   std::string config_path;

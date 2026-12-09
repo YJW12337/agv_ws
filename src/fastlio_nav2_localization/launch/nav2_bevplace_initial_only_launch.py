@@ -21,6 +21,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     share_dir = get_package_share_directory("fastlio_nav2_localization")
+    fast_lio_share = get_package_share_directory("fast_lio")
     package_prefix = get_package_prefix("fastlio_nav2_localization")
     workspace_root = os.path.dirname(os.path.dirname(package_prefix))
 
@@ -32,6 +33,9 @@ def generate_launch_description():
     nav2_params_file = LaunchConfiguration("nav2_params_file")
     lattice_filepath = LaunchConfiguration("lattice_filepath")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
+    teaser_cloud_qos_reliable = LaunchConfiguration("teaser_cloud_qos_reliable")
+    rslidar_config = LaunchConfiguration("rslidar_config")
+    fastlio_config = LaunchConfiguration("fastlio_config")
     bevplace_python = LaunchConfiguration("bevplace_python")
     checkpoint = LaunchConfiguration("checkpoint")
     start_fastlio = LaunchConfiguration("start_fastlio")
@@ -111,6 +115,28 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("pointcloud_topic", default_value="/cloud_registered_imu"),
         DeclareLaunchArgument(
+            "rslidar_config",
+            default_value=os.path.join(
+                fast_lio_share, "config", "rslidar_rsairy_fastlio_navigation_local_avoidance.yaml"
+            ),
+            description="RSAIRY 直连驱动参数文件。",
+        ),
+        DeclareLaunchArgument(
+            "fastlio_config",
+            default_value=os.path.join(
+                fast_lio_share, "config", "rsairy_navigation_local_avoidance.yaml"
+            ),
+            description="FAST-LIO 参数文件。默认只做去畸变(scan_to_map_enable=false)；"
+            "把 FAST-LIO 当里程计用时换成 rsairy_navigation_fastlio_odom.yaml。",
+        ),
+        DeclareLaunchArgument(
+            "teaser_cloud_qos_reliable",
+            default_value="true",
+            description="TEASER 点云订阅可靠性。默认点云 /cloud_registered_imu 是 RELIABLE，故默认 true；"
+            "若把 pointcloud_topic 改成 raw 节点的 /cloud_registered_imu_raw(BEST_EFFORT 发布)，"
+            "必须设 false。",
+        ),
+        DeclareLaunchArgument(
             "bevplace_python",
             default_value=os.path.join(workspace_root, ".venv", "bevplace", "bin", "python"),
             description="包含 CUDA PyTorch、rclpy 的 Python。",
@@ -154,6 +180,17 @@ def generate_launch_description():
             "imu_republish_config",
             default_value=os.path.join(share_dir, "config", "imu_republish.yaml"),
             description="rslidar IMU 轴转换 + 重发布参数文件。",
+        ),
+        # imu_republish 以前挂在 use_imu_fusion 下面（只喂 EKF）。但方案1（2026-11-07）
+        # 之后它还要给 FAST-LIO 发一路「已校零偏」的 IMU（/rslidar_imu_calibrated），
+        # 而 FAST-LIO 里程计模式下 use_imu_fusion=false、EKF 不能开（会和 odom bridge
+        # 抢 odom->base_link）。所以单独拆一个开关：默认跟随 use_imu_fusion（老行为
+        # 不变），FAST-LIO 模式在 nav2_bevplace_fastlio_odom_launch.py 里显式设 true。
+        DeclareLaunchArgument(
+            "start_imu_republish",
+            default_value=use_imu_fusion,
+            description="是否启动 imu_republish_node。默认跟随 use_imu_fusion；"
+            "FAST-LIO 里程计模式必须为 true（FAST-LIO 订阅它发的 /rslidar_imu_calibrated）。",
         ),
         DeclareLaunchArgument(
             "odom_bridge_enable_odom_input",
@@ -204,6 +241,8 @@ def generate_launch_description():
                 "nav2_params_file": nav2_params_file,
                 "lattice_filepath": lattice_filepath,
                 "pointcloud_topic": pointcloud_topic,
+                "rslidar_config": rslidar_config,
+                "fastlio_config": fastlio_config,
                 "start_fastlio": start_fastlio,
                 "start_teaser": "false",
                 "start_nav2": start_nav2,
@@ -226,6 +265,12 @@ def generate_launch_description():
             name="bevplace_relocalization_node",
             prefix=bevplace_python,
             output="screen",
+            # 2026-11-13 16:31:21 实测：节点在 _hibernate 里销毁订阅时撞上
+            # MultiThreadedExecutor 取数据的竞态（rclpy InvalidHandle），进程退出码 1 后
+            # 再没人拉起，后面 13 分钟一次纠偏都没有。竞态本身已在节点里修掉（不再销毁订阅），
+            # 这里再加一层兜底：任何崩溃都由 launch 自动拉起。
+            respawn=True,
+            respawn_delay=2.0,
             parameters=[
                 config,
                 {
@@ -281,6 +326,8 @@ def generate_launch_description():
                 {
                     "session_dir": session_dir,
                     "pointcloud_topic": pointcloud_topic,
+                    "cloud_qos_reliable": ParameterValue(
+                        teaser_cloud_qos_reliable, value_type=bool),
                     "map_frame": "map",
                     "odom_frame": "odom",
                     "base_frame": base_frame,
@@ -324,7 +371,7 @@ def generate_launch_description():
             name="imu_republish_node",
             output="screen",
             parameters=[imu_republish_config],
-            condition=IfCondition(use_imu_fusion),
+            condition=IfCondition(LaunchConfiguration("start_imu_republish")),
         ),
         Node(
             package="robot_localization",

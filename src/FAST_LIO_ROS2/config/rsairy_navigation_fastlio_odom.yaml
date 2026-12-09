@@ -1,0 +1,146 @@
+/**:
+  ros__parameters:
+    feature_extract_enable: false
+    # ============================================================================
+    # 导航「FAST-LIO 当里程计」专用参数：
+    #   与 rsairy_navigation_local_avoidance.yaml（只去畸变出云）的唯一本质区别是
+    #   scan_to_map_enable: true —— 打开 scan-to-map 匹配才会计算并发布 /Odometry。
+    #   其余参数针对「原生 5Hz 点云 + 需要保证匹配精度」重调：
+    #     5Hz 单帧预算 200ms，够用 3 轮迭代和更细的体素；
+    #     体素从导航模式的 0.5m 收到 0.4m，兼顾配准精度与 Jetson 负载（建图用 0.3m）。
+    # ============================================================================
+    scan_to_map_enable: true
+    point_filter_num: 2
+    max_iteration: 3
+    filter_size_surf: 0.4
+    filter_size_map: 0.4
+    cube_side_length: 300.0
+    runtime_pos_log_enable: false
+    map_file_path: "rsairy_map.pcd"
+    diagnostics:
+      internal_timing_log_enable: true
+      internal_timing_log_path: "mapping_sessions/fastlio_internal_timing.csv"
+      internal_timing_print_interval: 50
+      # 每帧点到面残差/有效点数，用来判断 odom 是否在退化场景里失锁。
+      mapping_quality_publish_enable: true
+      mapping_quality_topic: "/fastlio/mapping_quality"
+      # 5Hz 下每帧都是宝贵的匹配输入，积压时优先丢旧帧保实时；
+      # 但缓冲只留 3 帧，避免拿着几百毫秒前的点云去匹配现时点云。
+      realtime_lidar_drop_enable: true
+      max_lidar_buffer_size: 3
+      max_lidar_buffer_latency_ms: 300.0
+      executor_threads: 4
+      # 必须 false：rslidar_sdk 以 BEST_EFFORT 发布 /rslidar_points，
+      # RELIABLE 订阅端与非可靠发布端不兼容（收不到任何点云）。
+      lidar_qos_reliable: false
+      lidar_qos_depth: 5
+      imu_qos_reliable: false
+      imu_qos_depth: 20
+      imu_callback_timing_log_enable: true
+      imu_callback_timing_log_path: "mapping_sessions/fastlio_imu_callback_timing.csv"
+      imu_timing_warn_wall_gap_ms: 50.0
+      imu_timing_warn_stamp_gap_ms: 50.0
+      imu_timing_burst_wall_interval_ms: 1.0
+      imu_timing_burst_stamp_interval_ms: 2.0
+      imu_callback_queue_warn_size: 100
+      lidar_preprocess_timing_log_enable: true
+      lidar_preprocess_timing_log_path: "mapping_sessions/fastlio_lidar_preprocess_timing.csv"
+      lidar_preprocess_warn_ms: 20.0
+      lidar_preprocess_print_interval: 50
+      lidar_preprocess_stale_behind_imu_ms: 500.0
+
+    common:
+      lid_topic: "/rslidar_points"
+      # 方案1（2026-11-07）：改用 imu_republish_node 转发的「同轴序、同时间戳、仍为 g 单位、
+      # 但已减 yaw 陀螺零偏(见 imu_republish.yaml 的 gyro_bias_z，2026-11-16 重标为
+      # -0.004941 rad/s)并乘 gyro_scale(1.046)」的 IMU。
+      # 原来直接吃 /rslidar_imu_data，零偏 0.275°/s 全程在积分，实测每轮导航 map->odom
+      # 航向都被纠正 +2.0~2.4°（四次同号，系统性）；直行越走越歪主要是它。
+      # 轴序没变，所以下面的 extrinsic_R / extrinsic_T 一个都不用改。
+      # 依赖：imu_republish_node 必须先跑（两个导航 launch 都已包含）。
+      # 回退：把这里改回 "/rslidar_imu_data" 并重启，即恢复旧行为。
+      imu_topic: "/rslidar_imu_calibrated"
+      time_sync_en: false
+      time_offset_lidar_to_imu: 0.0
+
+    preprocess:
+      lidar_type: 5
+      scan_line: 96
+      # 原生点云 5Hz。RSAIRY 走逐点 timestamp，scan_rate 不参与时间戳重建，
+      # 但保持与实际帧率一致，避免误导后续排查。
+      scan_rate: 5
+      timestamp_unit: 0
+      # 与「只去畸变」模式不同：这里近距点会进 scan-to-map，车体自反射/雨雾噪点会被
+      # 当作静止特征污染 odom，所以盲区从 0.10 收到 0.30（建图也用 1.0）。
+      # 局部避障的 obstacle_min_range 本来就是 0.30 m，不影响障碍标记。
+      blind: 0.30
+
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      # 匹配只用近中距离：远点噪声大，而且导航场景不需要 60m 建图。
+      det_range: 40.0
+      extrinsic_est_en: false
+      extrinsic_T: [0.004343, 0.004163, -0.004386]
+      extrinsic_R: [-0.021020985, -0.999637469,  0.016824040,
+                    -0.999778732,  0.021031094,  0.000424149,
+                    -0.000777823, -0.016811401, -0.999858376]
+
+    publish:
+      path_en: false
+      map_en: false
+      # 需要看匹配效果（/cloud_effected）时临时改 true。
+      effect_map_en: false
+      scan_publish_en: true
+      scan_worldframe_pub_en: false
+      dense_publish_en: false
+      scan_bodyframe_pub_en: true
+      # 局部避障与 BEVPlace 共用去畸变 body cloud，保留完整点密度，由避障节点体素化。
+      dense_bodyframe_pub_en: true
+
+    pcd_save:
+      pcd_save_en: false
+      interval: -1
+
+    # ---- 方案2：匹配先验地图（默认关闭，需要实车确认后再开）----
+    # 打开后：等 map->odom 可用（BEVPlace 首帧定位 / 停靠纠偏定稿之后，且距启动
+    # 至少 anchor_delay_sec 秒），把建图 session 的先验地图 PCD 变换到 odom 系后
+    # 灌进 ikd-tree，之后每帧扫描都是拿先验地图做匹配，odom 因此被钉在地图上，
+    # 不再自己漂（当前默认行为是「拿自己刚建的图匹配自己」，漂移在内部不可观测）。
+    #
+    # 为什么默认关闭：
+    #   1. 它把里程计和「可能出错的初始 map->odom」耦合起来。现在 map->odom 错了
+    #      只影响地图层、后面还能纠回来；一旦 odom 被钉在先验地图上，错误的初始
+    #      位姿会把里程计一起拖走，且更难恢复。
+    #   2. ikd-tree 里多几十万点，Jetson 的内存/CPU 占用明显上升（这台机器曾因内存
+    #      不足把 rslidar 驱动 OOM 掉）。
+    # 打开方法：enable 改 true、pcd_path 指向本 session 的先验地图，然后观察日志里
+    # 「方案2 已启用」这一行的点数与耗时，并确认 /Odometry 不再漂。
+    prior_map:
+      enable: false
+      # 用截过高度的 elevation_cropped_map.pcd（75MB / 234 万点），不要用
+      # red_yellow_removed_map.pcd（770MB / 2400 万点）——后者在这台 Jetson 上
+      # 很可能把内存吃爆（历史上就 OOM 掉过 rslidar 驱动）。下面的 max_file_mb
+      # 是兜底闸门，超限直接拒绝加载。
+      pcd_path: "/home/yu/cleaner/mapping_sessions/2026-11-04_09-56-46_leveled/elevation_cropped_map.pcd"
+      # PCD 在 map 系，本节点世界系是 odom，两者由这个实时 TF 桥接。
+      map_frame: "map"
+      odom_frame: "odom"
+      # 灌进 ikd-tree 前的体素降采样边长（m）。0.4 与建图 filter_size_map 一致。
+      leaf_size: 0.4
+      # 只装当前位姿这个半径内的点：够匹配用，又不至于把整张图塞进内存。
+      max_radius_m: 60.0
+      # 启动后至少等这么久才灌图，确保 BEVPlace 已经给出（并通过验证的）map->odom。
+      anchor_delay_sec: 60.0
+      # 先验地图相对 odom 的整体高度补偿（m，加在 odom 的 z 上）。odom 由 FAST-LIO
+      # 初始化，z≈0 在雷达处、地面在 z≈-0.3~-0.5；而建图 session 的地图原点在地面
+      # 以上约 1.77 m（leveling_report.txt：地面在原始世界系 y=-1.769，map_z=原始 y）。
+      # 不补这个差值，首帧会拿 1.3m 的 z 偏差去匹配，靠点到面残差慢慢收敛（odom z
+      # 会平移同样的量，2D 导航不受影响，但那段收敛过程没必要）。实车开方案2 时
+      # 按实际地面高度把它调成 -(1.769) + 实测地面 z 即可。
+      z_offset_m: 0.0
+      # 先验地图 PCD 体积上限，超了拒绝加载（防 OOM）。
+      max_file_mb: 300.0
