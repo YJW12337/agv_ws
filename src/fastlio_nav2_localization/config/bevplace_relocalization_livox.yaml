@@ -1,0 +1,631 @@
+# ============================================================
+# Livox MID-360S 版（2026-12-11）：地图坐标是 x 前 / y 左 / z 上，
+# source_* 改成恒等映射；teaser 版同时把 planar_map_odom_z 改成 -0.30。
+# 旧 RSAIRY 版本（同目录不带 _livox 的文件）保持原样。
+# ============================================================
+bevplace_relocalization_node:
+  ros__parameters:
+    # BEVPlace++ 实验节点：输出 top-K + 官方 local_feat/RANSAC 候选，最终发布交给 verifier。
+    session_dir: mapping_sessions/2026-06-12_15-29-00
+    # 2026-12-14：改用去天花板变体 B_no_ceiling（ceiling_z_m=3.0），
+    # 库（bev_imgs/描述子）和运行时查询图都只用 z<=3m 的点，天花板不参与 BEV 检索。
+    bev_database_dir: bevplace_prepared_accum2/B_no_ceiling
+    descriptors_file: descriptors_bevplace.npz
+    checkpoint: CNN_weight/model_best.pth.tar
+
+    pointcloud_topic: /cloud_registered_imu
+    map_frame: map
+    odom_frame: odom
+    lidar_frame: imu_link
+
+    # FAST-LIO odom 下累计局部子图，再变回当前 LiDAR 局部坐标生成 query BEV。
+    # 参数与 A_all 离线库对齐：离线端使用约 3 秒的邻近 keyframe 子图，
+    # 不做体素降采样，也不在生成 40 m BEV 前额外裁小半径。
+    # 时长 8s：上游点云实际 ~5Hz，8s 窗口能装 40 帧；静止子图重建只需 4 帧。
+    # 运动期原始点云未去畸变、会糊掉，故「移动→停止」时清空子图重建（见 enable_motion_stop_submap_reset）。
+    min_accumulated_frames: 4
+    max_accumulated_frames: 40
+    # 子图规模闸门（首次定位除外）：已经定位过之后，子图帧数不到这个数就不发起尝试，
+    # 继续等静止帧攒够。拐角停转的「停—转—停」会产生一串 1s 级假静止，每次都清空子图，
+    # 于是 attempt 常拿 7~10 帧的碎子图去检索：实测 desc 0.23~0.40、RANSAC 内点比
+    # 0.08~0.19（≈瞎猜），结果在 1m 量级乱跳，验证器必然判不一致，白跑一次 torch 推理；
+    # 27~40 帧时 desc 0.08、内点比 0.45~0.51，结果彼此只差几厘米。
+    # 15 帧 ≈ 静止 3~5s（按上游 ~3~5Hz 估）。要更快出结果就调小，仍乱跳就调大。
+    min_attempt_frames: 15
+    local_submap_duration_sec: 8.0
+    local_submap_radius_m: 40.0
+    # 2026-12-15 密度匹配：库 B_no_ceiling 每个 anchor 是 ±2 关键帧（5 帧）子图，
+    # 去天花板后约 4.0 万点 / 1585 个 BEV 像素 ≈ 25 点/像素（实测 manifest）。
+    # 运行时查询累积最多 40 帧（10Hz、4s，与库的 ~1m 跨度相当），filter=1 时约 30 万点
+    # → 比库密 7~8 倍，BEV 像素被 min(count*10,255) 饱和成二值图，和库的描述子对不上（desc 0.65）。
+    # 用 0.05m 体素去重（每体素留 1 点）把查询降到约 3.5~4.5 万点，与库的 ~4 万点对齐。
+    local_submap_voxel_leaf_size: 0.10
+    relocalization_period_sec: 5.0
+    # 子图内容年龄上限（墙钟秒）：本节点一次尝试里要跑 torch 推理 + RANSAC，实测能把回调
+    # 队列压住好几秒（探针记录到 srccloud_age 15s+）。积压时子图描述的是「几秒前的位置」，
+    # 拿去配位姿会把 map->odom 锚点按「速度 × 滞后」固化错（实测 1.0~1.8m），停车后所有
+    # 测量都与这个被污染的锚点对不上、门限全拒 → 看起来像定位死锁。
+    # 太旧的帧不进子图；最新帧都超过这个年龄就整次跳过快（宁可不定位，也别锚偏）。
+    enable_submap_age_guard: true
+    max_frame_age_sec: 3.0
+    # 多线程执行器线程数：TF 订阅、点云回调、重定位尝试各占一路，任何一路被 torch 卡住都会
+    # 把另外两路饿死（点云不更新 → 子图内容过期；/tf 不更新 → 「最新 TF」是十几秒前的 odom，
+    # 正是现场看到的「BEVPlace 拿到的 odom 是过时的」）。3 是下限，4 留一路余量。
+    executor_threads: 4
+    # 启动后立即尝试；失败后 odom 有足够位移/转角时立即重试，静止时也会周期重试。
+    auto_retry_until_localized: true
+    retry_translation_m: 0.50
+    retry_yaw_deg: 15.0
+    # 静止重试周期。原来是 1.0s：方案一(无 TEASER)下 require_local_tracking_accept=true 永远等不到
+    # 接管信号，于是每 1~2s 就跑一次完整全局搜索(torch CNN+RANSAC+GICP，单次 3~5s CPU)，
+    # 常驻 200%+ CPU，把 6 核 Jetson 压到 load 24+ 换页，连带 rslidar 驱动 DDS 发布停滞、RSS 泄漏。
+    # 静止纠偏是安全网，30s 一次足够；行进中仍按 retry_translation_m/yaw 触发。
+    stationary_retry_period_sec: 30.0
+    # 点云断流看门狗：超过这么多秒没有收到新的定位点云就报错并停止空转重试。
+    # 静止重试的计时用「墙上时钟」而不是点云 stamp——RSAIRY 原始点云 stamp 走得比真实时间慢，
+    # 且雷达驱动被 OOM 杀掉时会直接停滞，此时 stamp 差值恒为 0，重试会静默失效
+    # （表现为只刷 waiting_odom_motion ... stationary_wait=0.0s，再也不做 BEVPlace 尝试）。
+    cloud_stall_timeout_sec: 3.0
+    # 移动→停止检测：停止后清空被运动糊点云污染的子图，只用干净静止帧重新定位，
+    # 避免「停止后要等 8s 子图窗口刷新」的延迟。由相邻帧 odom->lidar 变换差估速度判定。
+    enable_motion_stop_submap_reset: true
+    # 2026-11-30：0.05/0.05/3 → 0.10/0.08/5。停稳收尾还会溜 4~5cm/s，旧阈值把它判成
+    # "又动了"→ 到站纠偏 abort_moving（11-30 15:46 轮停靠点 #4：2s 溜 9cm 被掐）。
+    # 真实起步 ≥0.12m/s、原地转 ≥0.4rad/s，不会误判。
+    motion_stop_linear_threshold: 0.10
+    motion_stop_angular_threshold: 0.08
+    motion_stop_confirm_frames: 5
+
+    # ---- 停靠点纠偏 ----
+    # 路径跟踪到临时停靠点停稳后，waypoint_docking 会发一次「停靠中 #N」；命中关键词就
+    # 唤醒本节点做**一次性**就地纠偏：只在「当前 odom 推算的 map 位置」周围
+    # docking_correction_radius_m 内检索关键帧，不做全局搜索（避免跳到相似的别处），
+    # 结果仍要过 verifier 的 small_gicp + 跳变门 + 一致性门才会改 map->odom。
+    # 超时、次数用完、车又开走都会收工并重新休眠（不会在停靠点空转烧 CPU）。
+    # 手动测试：ros2 topic pub --once /waypoint_docking/status std_msgs/String \
+    #   "{data: '停靠中 #99'}"   ← 关键词在途即可，不必真到站。
+    enable_docking_correction: true
+    docking_correction_status_topic: /waypoint_docking/status
+    docking_correction_trigger_keywords: ["停靠中"]
+    # 搜索半径：用户要求「当时 odom 位置方圆 10m」。
+    docking_correction_radius_m: 10.0
+    # 第 1 个样本被采纳后，后续样本的检索半径收到这个值（<=0 关闭）。
+    # 实测同一停靠点(map≈94.1,-91.4) 10m 内就有 125~131 个关键帧，而每次尝试只验几个，
+    # 「这一次抽到哪几个」决定了成不成 —— 第 1 次是抽奖，抽中以后就没必要再赌一遍。
+    # 收到 5m 后，后续样本基本只可能落在刚采纳的位置附近，两票吻合几乎必然发生。
+    docking_correction_refine_radius_m: 5.0
+    # 一次纠偏的总时限 / 次数。
+    # 2026-11-07：verifier 改「中位聚合 + 一致性定稿」后，一次纠偏不再「首个 accept 就收工」，
+    # 而是等窗口里出现 result_consensus_min_samples(2) 个互相吻合的样本（x/y <=0.25m、
+    # yaw <=1.5°）才收工。
+    # 单次尝试实测：2 候选 4.9~7.2s；改 4 候选后约 11~13s，间隔 3s。
+    #   两票吻合（典型）      : 13 + 3 + 11 = 27s
+    #   第 1 次被跳变门拒一次 : +14s       = 41s
+    #   5 次全用完            : ~65s（新时限）
+    # 2026-12-02：停靠停留 30s→10s，把多出的时间给纠偏：时限 55→65s、次数 4→5。
+    # 65s 仍刻意小于停靠节点的 correction_wait_timeout_sec(70s)：保证纠偏先收工、
+    # 车再起步，不会出现「车已经在走、verifier 还在往窗口里塞样本」。
+    docking_correction_timeout_sec: 65.0
+    docking_correction_max_attempts: 5
+    docking_correction_retry_period_sec: 3.0
+    # 默认不许回退全局：纠偏必须是「就地小修」，回退全局就等于把停靠点的保障打穿。
+    docking_correction_fallback_to_global: false
+    docking_correction_require_stationary: true
+
+    # ---- 方案3：行进中周期纠偏（2026-11-07）----
+    # 停靠纠偏只在停靠点发生（几十米一次），直线段中间完全无人纠偏。而实测每轮导航
+    # FAST-LIO 的 map->odom 航向都被改 +2.0~2.4°，40m 直线 ≈ 1.4m 横向偏差，且直线
+    # 跟踪的基准是「车自己当前位姿」，控制器天生看不见这个整体旋转。
+    # 这里每跑够 running_correction_distance_m 就唤醒一次做局部检索 + GICP，动作与
+    # 停靠纠偏相同（同样要过 fitness/overlap/跳变门），只是不要求停稳、只用局部检索、
+    # 次数更少。任何一项出问题都可以 enable_running_correction: false 一键回退。
+    enable_running_correction: true
+    running_correction_distance_m: 12.0
+    running_correction_min_interval_sec: 20.0
+    # 比停靠纠偏的 10m 还小：车在动，远处关键帧更容易撞上「同走廊长得像」的错误地点。
+    running_correction_radius_m: 8.0
+    running_correction_refine_radius_m: 4.0
+    running_correction_timeout_sec: 25.0
+    # 2 次：运动中 odom 一超过 0.5m，verifier 的中位聚合窗口就会被判成「新一次停留」
+    # 而重置，运动中永远攒不满共识，所以不指望多票定稿；第 1 票过了门就收工。
+    running_correction_max_attempts: 2
+    running_correction_retry_period_sec: 2.0
+    running_correction_require_stationary: false
+    running_correction_fallback_to_global: false
+    running_correction_stop_on_accept: true
+    # 行进中纠偏的落地方式，三选一，改这一行即可 A/B 来回切：
+    #   full     = 原行为，旋转+平移一起落地（一票过门就应用）。
+    #   yaw_only = A 方案（默认）。行进中只落地旋转，且绕机器人当前位置转（车的 map 坐标
+    #              不变）；平移不落地，等停靠点静止、三票中位定稿时再修正。
+    #              2026-11-12 run1 的 3.4m 偏差就是 15:29:00/15:29:59 两次低重叠采纳各
+    #              平移 1.48m/1.88m 造成的，此模式下这两次平移不会落地。
+    #   disabled = B 方案，完全不发起行进中纠偏（等同 enable_running_correction: false）。
+    # 单次旋转上限见验证器参数 running_correction_max_yaw_deg（默认 3°）。
+    running_correction_mode: yaw_only
+    # 进程被拉起后的恢复（launch respawn / 手动重启）：启动时如果 map->odom 已经在发布
+    # （验证器的锚点还在；publish_localization_seed=false 时它会一直发），说明定位没丢，
+    # 跳过全局检索、直接按「已定位」恢复，并立刻做一次局部检索 + 姿态修正，之后按
+    # running_correction_distance_m 的周期继续。
+    # false = 老行为：重启后一定先做全局检索（慢，且是错地点匹配的主要来源）。
+    resume_from_existing_map_odom: true
+
+    # ---- RViz 手动给定位置 → 局部关键帧搜索（测试功能）----
+    # 启动时同时传 launch 参数 manual_pose_search_enable:=true，才会：
+    #   1) verifier 不再直接采纳 /initialpose；
+    #   2) BEVPlace 节点以 RViz 2D Pose Estimate 给出的位姿为圆心，在下面半径内的
+    #      关键帧里做 BEVPlace 检索，再经 verifier small_gicp 验证，通过后才平滑更新 map->odom。
+    manual_pose_search_topic: /initialpose
+    manual_pose_search_radius_m: 8.0
+    manual_pose_search_refine_radius_m: 4.0
+    manual_pose_search_timeout_sec: 65.0
+    manual_pose_search_max_attempts: 5
+    manual_pose_search_retry_period_sec: 3.0
+    base_frame: base_link
+
+    # ---- 每次匹配尝试的结构化 CSV 日志 ----
+    # 一轮尝试写一行到 <session_dir>/bevplace_match_logs/bevplace_match_<启动时间>.csv
+    # （或 match_log_dir 指定，相对路径相对 session_dir），包含：
+    # 子图帧数/时空跨度/点数/BEV 像素数、检索范围/圆心、每个候选的描述子距离与
+    # RANSAC inliers/ratio/source、最佳候选、verifier 的 accept/reject 及
+    # fitness/overlap/yaw_corr/runner/agg 等。enable_match_log=false 可关闭。
+    enable_match_log: true
+    match_log_dir: ""
+    # 等 verifier 回执的超时（兜底，只在回执真丢了时生效）。原来 30.0：一旦回执没被识别
+    # （consistency_pending/consistency_reject 两种字符串以前对不上，见 verifier_status_callback）
+    # 就要白等半分钟，一致性门要 3 个样本 → 每次修正 60~90s。现在这两种回执已识别，正常一轮
+    # 只需 small_gicp（~3s），5s 足够兜底；真超时也不会把修正拖到半分钟以上。
+    # 2026-12-14 实测：验证器 4 个候选要 5~9s，5s 超时导致 accept 迟到被当 late verdict 丢弃。
+    # 同时把 max_candidates_to_verify 从 4 提到 8（~10~18s），这里放宽到 20s。
+    verifier_result_timeout_sec: 20.0
+    # 按 stamp 查不到 odom TF 时是否退化用「最新 TF」。
+    # 注意：这是丢精度的降级路径——「最新 TF」配的不是这一帧点云对应的时刻，
+    # 一旦走这条路，map->odom 就会按「速度 × 错位时间」被配歪。raw 转换节点已透传
+    # 驱动打好的 ROS 域 stamp（restamp_with_ros_time=false），正常应该走不到。
+    # 保留 true 只是防止 TF 偶尔晚到几十毫秒时丢掉整帧；走这条路的帧数会在 status 里报出来。
+    use_latest_tf_on_extrapolation: true
+    # 按 stamp 查不到 odom TF 时，先挂起最多这么多秒等 FAST-LIO 追上再用，
+    # 而不是立刻用「最新 TF」凑时刻（会造成 v×Δt 的系统性偏差；实测 27~30% 的帧会走那条路）。
+    # 0 = 关闭等待（旧行为）。超时后仍查不到就走 use_latest_tf_on_extrapolation 的策略。
+    odom_tf_wait_sec: 0.5
+
+    # 必须和数据库生成时保持一致；导航默认使用离线回环生成的 A_all 数据库。
+    bev_variant: B_no_ceiling
+    bev_range_m: 40.0
+    bev_resolution_m: 0.4
+    ceiling_z_m: 3.0
+    ground_z_min_m: -0.45
+    ground_z_max_m: 0.10
+
+    # 候选截断上限：局部搜索把候选缩到 15m 圈后仍按描述子距离只取前 N，
+    # 退化走廊里正确关键帧可能被同走廊"长得像"的邻居挤出前 8，曾放大到 12 留余量。
+    # 2026-10-15 按实测退回 6：每个候选要跑一次 rigidRansac(1000 迭代)，空载实测
+    # 0.268s/个（12 个 = 3.2s）；而 2026-10-15 那轮 13 次尝试里胜出的一直是同一个
+    # candidate_id=8（desc 0.07–0.14、inliers 32–53），没有一次需要第 7 名以后的候选。
+    # 若现场再出现"候选排到 6 名外、修正不触发"，把它调回 8~12 即可。
+    # Livox / 小尺寸自相似地图专用：起点和环路对面的 BEV 描述子几乎一样，
+    # 正确关键帧常排到 10~20 名（2026-12-11 实测：小地图里 kf1/kf2 排 15/20 名，
+    # top_k=6 时正确帧根本进不了候选，验证器只能对错误地点做 GICP，永远 fitness>1）。
+    # 16 名 × 每个候选 ~1.3s GICP ≈ 20s/轮，冷启动可以接受。
+    # RSAIRY 大图仍用 6（bevplace_relocalization.yaml）。
+    top_k_candidates: 16
+    # 2026-12-16：候选空间去重。库关键帧间距约 0.22m，原来 top-16 常是同一地点
+    # 前后 ~3m 的相邻重复帧；改为与已选候选取 map 平面距离 >= 1.0m 才纳入，
+    # 让 16 个候选覆盖不同地点，真正提高召回。
+    candidate_min_separation_m: 1.0
+    # 2026-12-16：GICP 名额预留。verifier 每轮实际验证前 max_candidates_to_verify(8) 个，
+    # 这里从前 8 个里留 50%（4 个）给局部检索圆心附近空间最近的关键帧（同样按
+    # candidate_min_separation_m 去重），避免描述子排序把真正近邻挤出 top-8。
+    # verifier_candidate_slots 必须与 verifier 段的 max_candidates_to_verify 保持一致。
+    verifier_candidate_slots: 8
+    nearest_keyframe_quota_ratio: 0.5
+    max_descriptor_distance: 1.3
+
+    # local_feat 有界 LRU 缓存：数据库 npz 只存了全局描述子，候选关键帧的
+    # (1,128,201,201) float32 局部特征要在现场跑一次 REIN 前向（约 0.09s）现算，
+    # **每个 20.7MB**（这就是 "全都缓存要 2.7GB" 的原因，这台 Jetson 是统一内存）。
+    # 2026-10-31 实测：本轮 2026-10-11 的 2585 帧库，RSS 从启动的 1576MB 一路涨到
+    # 1855~1890MB，逐步爬升的量级正是"每 2s 采样涨一个 ~20MB 条目"。
+    # top_k_candidates=6 时一轮最多用 6 个，缓存 8 个已够覆盖一轮 + 下一轮多半命中的那个，
+    # 再多只是白占内存（12 个 = 248MB）。真需要更大就调这里，别改代码默认值。
+    local_feat_cache_size: 16
+
+    # 启动首次用全局检索；定位成功后再丢失（重定位）时，用里程计实时位姿限定在
+    # 附近一定范围内的关键帧做检索，减少候选并避免跨地点误匹配。
+    enable_odom_local_search: true
+    local_search_radius_m: 15.0
+    # 附近没有任何关键帧或全部未过描述子门限时，回退全局检索兜底。
+    local_search_fallback_to_global: true
+
+    # 对齐官方流程：FAST 角点 + REIN dense local_feat 匹配 + RANSAC.py::rigidRansac。
+    fast_threshold: 20
+    max_local_feature_matches: 256
+    # 2026-12-16 放宽 RANSAC 误杀（召回优先，真假仍由 verifier small_gicp 判）：
+    # 12-14 跟踪实测内点中位仅 7，原门限 8 把大量正确/近正确候选直接丢掉。
+    min_ransac_inliers: 5
+    min_ransac_inlier_ratio: 0.03
+
+    # RANSAC 失败时候选仍保留前 N 个交给关键帧 PCD + 多 yaw small_gicp。
+    # 2026-12-16：5 → 8，与 verifier 的 max_candidates_to_verify 对齐（去重后这 8 个是不同地点）。
+    enable_descriptor_gicp_fallback: true
+    descriptor_gicp_fallback_top_k: 8
+
+    # 完整累计子图继续生成 A_all query；只对网络发送给 small_gicp 的副本提前预处理。
+    # 参数与下方 verifier 的 registration_* 完全一致，避免改变 GICP 实际输入几何。
+    verifier_source_voxel_leaf_size: 0.40
+    verifier_source_enable_range_filter: true
+    verifier_source_min_range_m: 1.0
+    verifier_source_max_range_m: 24.0
+    verifier_source_enable_z_filter: true
+    verifier_source_min_z_m: -0.8
+    verifier_source_max_z_m: 2.4
+
+    # 安全默认值：Python 节点只用于候选调试；正式 TF 由 verifier 决定。
+    publish_map_to_odom: false
+    allow_unverified_publish: false
+
+    status_topic: /fastlio_nav2/bevplace/status
+    candidates_topic: /fastlio_nav2/bevplace/candidates
+    candidate_ids_topic: /fastlio_nav2/bevplace/candidate_ids
+    source_cloud_topic: /fastlio_nav2/bevplace/source_cloud
+    verifier_status_topic: /fastlio_nav2/bevplace/verifier/status
+    local_tracking_status_topic: /fastlio_nav2/bevplace/local_tracking/status
+    require_local_tracking_accept: false
+
+bevplace_registration_verifier_node:
+  ros__parameters:
+    # C++ verifier 订阅 BEVPlace 候选和 source cloud，用 small_gicp/NDT 精配准验证。
+    session_dir: mapping_sessions/2026-06-12_15-29-00
+    # 2026-12-17：全局匹配地图改为去 3m 以上高度的版本（3.74M 点 / 115MB）。
+    global_map_pcd: red_yellow_removed_map_z3.pcd
+
+    source_cloud_topic: /fastlio_nav2/bevplace/source_cloud
+    candidates_topic: /fastlio_nav2/bevplace/candidates
+    candidate_ids_topic: /fastlio_nav2/bevplace/candidate_ids
+    status_topic: /fastlio_nav2/bevplace/verifier/status
+    global_map_topic: /fastlio_nav2/bevplace/global_map
+    local_submap_topic: /fastlio_nav2/bevplace/verifier/local_submap
+    target_submap_topic: /fastlio_nav2/bevplace/verifier/target_submap
+    aligned_submap_topic: /fastlio_nav2/bevplace/verifier/aligned_submap
+
+    map_frame: map
+    odom_frame: odom
+    lidar_frame: imu_link
+    base_frame: base_link
+    # Livox 版用 launch 参数 manual_pose_search_enable 控制：开启时由 BEVPlace 节点做
+    # 8m 局部检索 + 验证，verifier 关闭直接采纳 /initialpose（launch 会覆盖此参数）。
+    enable_manual_initial_pose: false
+    manual_initial_pose_topic: /initialpose
+    tf_lookup_timeout_sec: 0.10
+    # 同上：按 stamp 查不到时就退化成「最新 TF」，会把点云内容与 odom 时刻错开。
+    # 注意 C++ 里 TF 缓冲的缓存时长固定 60s（kTfCacheTimeSec），必须大于「一次判定耗时」：
+    # 判定链（torch 候选 → RANSAC → 多候选多 yaw + 平移网格 GICP）实测 ~12s，默认 10s 缓存
+    # 会让 12s 前的 stamp 查不到 → 假跳变 1.79m 拒掉正确候选。
+    use_latest_tf_on_extrapolation: true
+
+    # Livox 地图已经是 X 前、Y 左、Z 上，加载 map 时恒等映射。
+    source_forward_axis: "x"
+    source_left_axis: "y"
+    source_up_axis: "z"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+
+    global_map_voxel_leaf_size: 0.30
+    target_submap_radius_m: 12.0
+    # 用候选 ID 精确加载 A_all manifest 对应的关键帧点云作为 GICP target。
+    # 2026-12-14：改用去天花板变体 B_no_ceiling（ceiling_z_m=3.0），
+    # 库（bev_imgs/描述子）和运行时查询图都只用 z<=3m 的点，天花板不参与 BEV 检索。
+    bev_database_dir: bevplace_prepared_accum2/B_no_ceiling
+    use_candidate_keyframe_target: true
+    # 全局描述子不提供朝向；已定位后按 odom 门只做小范围修正，只需 ±5°（3 个假设）。
+    # 冷启动全局找回时仍建议大范围，但静止/连续场景收紧可大幅提速。
+    enable_keyframe_yaw_search: true
+    keyframe_yaw_search_step_deg: 5.0
+    keyframe_yaw_search_steps: 1
+    # 平移搜索：在 RANSAC 修正后的候选位姿周围 x/y 各 ±range 内按 step 铺网格，
+    # 用于跳出走廊退化时 GICP 沿走廊方向的错误局部极小。代价是乘法级放大
+    # (网格数 × yaw 数 × 候选数)，默认小网格 ±0.5m@0.5m = 3×3，已比纯 yaw 慢约 9 倍；
+    # 觉得慢就调大 step / 调小 range，甚至 enable 关掉。
+    # 已开启：实测走廊退化时 GICP 从好的 RANSAC 初值（距 odom 仅 0.39m）滑走 ~1.2m 到
+    # 假极小、被跳变门误拒，导致修正一直不触发。开平移搜索让 GICP 在初值附近 ±0.5m 网格
+    # 里找到真值（0.39m 那个），从而过门。代价：验证 GICP 次数约 ×9，Jetson 上单次验证
+    # 从 <1s 增至数秒，可接受；嫌慢就调大 step 或缩小 range。
+    enable_keyframe_translation_search: true
+    keyframe_translation_search_range_m: 0.5
+    keyframe_translation_search_step_m: 0.5
+    # 验证候选数：2 → 4（2026-11-07）。
+    # 原判断「正确候选就在 odom 附近、只验前 2 即可」被实测推翻：同一个停靠点
+    # (map≈94.1,-91.4) 10m 内有 125~131 个关键帧，描述子 top-2 经常全是走廊自相似的
+    # 错地方（实测 15:46 那次两个候选都落在前方 8.1m，fitness 0.48 / overlap 0.77，
+    # 比正确匹配的 0.659/0.704 还好），正确那一帧可能就在 rank3~4 却没被验证 → 整次尝试
+    # 直接判失败。多验 2 个候选不改任何门限，只是把选票多看两张；代价单次尝试 +约 5s。
+    # 从 4 提到 8：给正确的近邻关键帧更多机会进 GICP（GICP 对地点很敏感，能挡住错候选）。
+    max_candidates_to_verify: 8
+    min_source_points: 50
+    min_target_points: 80
+    source_cloud_max_age_sec: 1.0
+    # 候选 PoseArray、候选 ID 和大点云跨 topic 到达顺序不固定，按时间戳最多等待 3 秒。
+    candidate_sync_timeout_sec: 3.0
+    # source_cloud 已在 Python 发布前完成下方 registration_* 预处理，C++ 不再重复体素化。
+    source_cloud_preprocessed: true
+
+    registration_voxel_leaf_size: 0.40
+    enable_registration_range_filter: true
+    registration_min_range_m: 1.0
+    registration_max_range_m: 24.0
+    enable_registration_z_filter: true
+    registration_min_z_m: -0.8
+    registration_max_z_m: 2.4
+
+    # 可改为 ndt；默认 small_gicp。
+    registration_backend: small_gicp
+    gicp_max_iterations: 24
+    gicp_max_correspondence_distance: 3.0
+    gicp_transformation_epsilon: 0.0001
+    gicp_euclidean_fitness_epsilon: 0.0001
+    small_gicp_num_threads: 8
+    small_gicp_correspondence_randomness: 15
+    small_gicp_rotation_epsilon: 0.0001
+    ndt_resolution: 1.0
+    ndt_step_size: 0.10
+
+    fitness_score_max_range: 2.0
+    # 实测正确匹配 fitness 约 0.53~0.68；放宽放行正常候选，同时收紧以拒绝
+    # 平移没收敛好的坏结果（2.5 太松会放行位置偏的配准）。
+    # 注意这道门现在只用于「已经定位过」的重定位：那时有跳变门 + 一致性过滤兜底。
+    max_fitness_score: 2.0
+    # 冷启动（has_localization_ 为假）专用的 fitness 门。冷启动没有任何参照，fitness 是
+    # 唯一的质量证据。实测同一地点两簇候选分得很干净：
+    #   正确地点 fitness 0.35 / 0.59 / 0.60 / 0.97（id 1116/616/597/670）
+    #   错误地点 fitness 1.42 / 1.43 / 1.55 / 1.60 / 1.62 / 1.74 / 1.81（id 2320/2329/...）
+    # 用 2.0 等于把错的也放行（日志里一半「成功」其实是错定位）。设 0 = 关闭。
+    # 代价：冷启动失败会变多（错的被拒之后要等下一轮），但成功不再靠运气。
+    max_fitness_score_cold_start: 1.0
+    # 冷启动歧义门：两个**位置相差超过 cold_start_ambiguity_distance_m** 的候选都通过了
+    # 门控，且冠军 fitness 没有比次优好到 cold_start_ambiguity_fitness_ratio（越小越严格，
+    # 0.70 = 至少好 30%）时，判 ambiguous、这一轮不发布。
+    # 触发说明检索本身分不开这两个地方（日志里 top-6 常同时装着两簇 id，descriptor 只差
+    # 0.013），此时发布哪个都是赌运气；等车动一下换视点再来。
+    # 只在冷启动生效，已定位后的重定位由跳变门负责。
+    enable_cold_start_ambiguity_gate: true
+    cold_start_ambiguity_distance_m: 1.0
+    cold_start_ambiguity_fitness_ratio: 0.70
+    overlap_distance_m: 0.65
+    min_overlap_ratio: 0.15
+    max_yaw_correction_deg: 90.0
+    max_map_odom_roll_pitch_deg: 10.0
+    # 已定位后仍允许小幅修正。这里量的是「机器人真实位置/朝向修正」（候选把 lidar 放哪
+    # vs 当前定位+odom 把 lidar 放哪），不是 map→odom 变换差（后者有 yaw 修正时会被
+    # 到 odom 原点的杠杆臂放大，报出的跳变远大于机器人真实位移）。
+    # 跳变门只做「粗筛」：轮速 odom 的 yaw 转弯后会滑移几十度（差分轮打滑+死区），拿它当
+    # 紧基准会把「正确但偏离漂移 odom」的候选全拒掉、定位僵住（实测僵在 -33°~-41°）。
+    # 故放宽到能容忍一次典型 odom 漂移（yaw ~50°、xy ~1m）；真正防「错定位」交给下方
+    # 一致性过滤（连续 N 次一致才采纳）。若开了 IMU 融合（use_imu_fusion=true，odom yaw
+    # 由陀螺仪校正、不漂），可再收回 0.3m/8°。
+    # 注意：实测 xy 门不能靠放宽来救「不能触发修正」——真正原因是走廊退化时 GICP 从
+    # 好的 RANSAC 初值滑走 ~1m，跳变门恰好正确拦下了这个滑动（见 16:49 id=8：RANSAC 初值
+    # 距 odom 仅 0.39m，GICP 却滑到 1.22m 被拒）。放宽此门只会放行 GICP 的滑走坏结果。
+    # 2026-10-30 改为 2.0m（原 1.0）：模式F 下 map->odom 建好之后不再修正，FAST-LIO 的
+    # 累积漂移会直接表现为「机器人真实位置 vs odom 推定位置」的固定偏差，停靠点纠偏要修的
+    # 正是这个；门限留在 1.0 会把超过 1m 的漂移判成「跳变」而永远修不动。
+    # 代价：上面那条 GICP 滑走 ~1.2m 的坏结果现在能过这道门，防错定位只剩
+    #   一致性过滤(3 次一致、散布 ≤0.4m) + 重叠度 ≥0.15 + fitness ≤2.0，
+    # 所以停靠纠偏必须保持「只在 10m 圈内检索 + 不回退全局」，别为了图省事把
+    # docking_correction_fallback_to_global 打开 —— 那等于把最后一道地理约束也去掉。
+    # 2026-11-26 曾放到 4.0，当天 14:54 轮即出现一次 3.15 m 的错误停靠纠偏被放行
+    # （fit 1.06/ov 0.59、agg=1/3 单票；之后整条过道位姿带偏 ~3.15 m），故退回 2.5。
+    # 适用面：所有「全量落地」的修正（停靠纠偏、冷启动/全局、初始定位）都过这道门；
+    #   yaw_only 行进纠偏本来就跳过位置跳变门，不受影响。
+    max_map_odom_jump_m: 2.5
+    max_map_odom_jump_yaw_deg: 50.0
+    # 大平移品质门：跳变门只限制「一次最多搬多远」，分不清「真漂 0.7m」和「错配 0.7m」。
+    # 2026-11-27 10:22:20 第 3 个临时停靠点的 FULL 纠偏改了 (−0.64,−0.19)m，但 40 s 前
+    # 同一地点的行进匹配与位姿只差 0.04m、期间只走了不到 6m —— 这 0.67m 不可能是真实漂移；
+    # 该次 fit 1.17 / ov 0.505、单票、无次优，之后整段进度被多算 ~0.8m，到下一个停靠点
+    # 的高质量匹配（fit 0.28 / ov 0.90，0.9m 订正）才拨回。所以：平移跳变超过下面这个
+    # 距离的「全量落地」修正，额外要求 fit <= max、overlap >= min，不够就拒绝等下一票。
+    # <=0 关闭；yaw_only 行进纠偏不受影响（位置本来就不落地）。
+    # 2026-12-02 用户要求 0.3 -> 0.6：0.3~0.6m 的停靠纠偏不再走该品质门，
+    # 交给通用 fitness/overlap/跳变/一致性门；0.6m 以上仍要求 fit<=max、overlap>=min。
+    # 2026-12-16 放宽（用户要求，覆盖 12-16 前三个停靠点近邻候选的质量区间）：
+    # 原 fit<=0.8/ov>=0.6 会拒掉 fit 0.95~1.49、ov 0.38~0.54 的近邻匹配
+    # （停靠 #1 id3399 f0.985/o0.489、#1 id3402 f0.954/o0.538、#2 id540 f1.486/o0.377、
+    #  #3 id589 f1.280/o0.424）；现放宽到 fit<=1.6、overlap>=0.35。
+    # 仍保留 max_map_odom_jump_m=2.5m 与后的中位/一致性多票确认兜底。
+    large_correction_gate_jump_m: 0.6
+    large_correction_max_fitness: 1.6
+    large_correction_min_overlap: 0.35
+    # 大平移的“多票一致”放行（2026-11-30）：位姿可能带 1~2m 固定偏移（FAST-LIO），停靠点
+    # 的跳变匹配质量只有 fit≈0.9/ov≈0.55，过不了上面的品质门；但最近几次**独立尝试**
+    # （不同点云）算出的机器人位置彼此一致（<=tol）、且各自 fitness<=max_fitness 时，
+    # 说明这个偏移是一致结果，允许放行，再交给一致性/中位定稿做多票确认。
+    # 11-30 15:46 轮停靠点 #4：id 883/884 的跳变 1.445/1.454m（互差 1cm）、fit 0.97/0.90，
+    # 全被品质门拒；有这条后会放行。min_votes<=1 关闭。
+    large_jump_consensus_tol_m: 0.30
+    large_jump_consensus_max_fitness: 1.60
+    large_jump_consensus_min_votes: 3
+    large_jump_consensus_window_sec: 120.0
+    # 已被取代的裁决：验证器算完一条结论时，如果「这份候选的点云/初值」形成于另一次采纳
+    # 落地之前，说明它用的初值（客户端拿旧 map->odom 算出来的候选位姿）已经过期，GICP
+    # 只会围着错的初值收敛 —— 这种结论不发布、不回 reject 以外的任何状态，避免覆盖掉
+    # 已经正确的 map->odom。
+    # 2026-11-12 run2 实测：16:07:57 采纳了正确的 candidate 2193（fitness 0.371 / overlap
+    # 0.820），16:07:59 客户端拿到这条 accept 后休眠；但 16:07:55 提交的第 2 次尝试还在
+    # 验证器里跑，16:08:05 才出结论：candidate 2210，种子偏 31°，GICP 只纠回 4.4°，
+    # fitness 1.31 / overlap 0.46 照样过门；跳变门也因为 24.7m 力臂把 13m 平移抵掉、
+    # 只算出 1.10m 而放行。结果车头被甩 ~31°，cte 从 0.01 瞬间涨到 0.60，直行撞向障碍。
+    # 判别标准刻意不用「绝对 age」：验证器自己就要 4~7 秒才出结论，按 age 判会把所有尝试
+    # 都扔掉。margin_sec 用于容忍点云 stamp 与本地时钟的几十毫秒偏差。
+    drop_superseded_verdicts: true
+    superseded_verdict_margin_sec: 0.20
+    # 行进中纠偏只落地旋转时（客户端 running_correction_mode: yaw_only）的单次旋转上限。
+    # 实现方式是「绕机器人当前位置转」：新平移由「车的 map 坐标不变」反解，所以这个上限
+    # 直接决定单次采纳最多能把车头拧多少度。取 3°：run1/run3 里最大的正常行进纠偏旋转
+    # 是 1.88°/1.54°，而 run2 那种 31° 错跳在这里会被夹到 3° 且平移不落地。
+    # 平移永远不在行进中落地（要等停靠点静止后三票中位），所以这里没有平移上限参数。
+    running_correction_max_yaw_deg: 3.0
+    # 行进中专用质量门（只对 yaw_only 生效；full/disabled 不受影响）。
+    # 2026-11-16：IMU 零偏重标后（残余 ~0），这两条恢复到「和全局门一样」，等于不额外加严。
+    # 想再收紧（11-14 那套）就改回 max_fitness 1.0 / min_overlap 0.55。
+    # 2026-11-20 16:08 实测：fitness=1.51 / overlap=0.36 的弱匹配被采纳，造成约 6–7° 的
+    # 航向摆动（当天其它采纳是 0.40–0.90 / 0.60–0.81）。收到 1.2 挡掉这一类。
+    # 2026-11-24 按用户要求把 fitness 收回到 1.0（overlap 仍 0.15）。依据：回放最近 4 轮
+    # 日志，yaw_only 采纳 79 次，其中 fitness 在 1.0~1.2 的有 13 次（overlap 0.50~0.62，
+    # 单次修正 ≤2.5°），收 1.0 后这类不再落地。11-23 15:20 那轮少 3 次，其中包含
+    # 15:58:52 的 −1.56°（fitness 1.176/overlap 0.553），它当时引发了约 3° 的左摆。
+    running_correction_max_fitness: 1.2
+    running_correction_min_overlap: 0.15
+    # 修正量合理性门（按里程，yaw_only 与停靠/全局纠偏都生效）：
+    #   允许的单次航向修正 = max(min_deg, rate × 距上次采纳走过的里程)
+    # 实测本机真实漂移 0.03~0.08 °/m，rate 取 0.15 留一倍余量 → 12m 最多 1.8°、20m 最多 3°。
+    # 2026-11-16 16:47 轮那两次错配（12.7m 拧 3.21°、6.5m 拧 2.82° = 真实速率的 5~15 倍）
+    # 会被这道门挡掉；15:43 轮正常的 0.008~0.073 °/m 全部放行。
+    running_correction_dyaw_rate_max_per_m: 0.15
+    running_correction_dyaw_rate_min_deg: 1.0
+    # 高置信匹配（fitness <= 此值）可越过上面这道门：被搬动/长时间丢失后重新锚定会出现
+    # 合法的大修正，那种情况匹配质量通常很好。
+    # 2026-12-16：0.5 → 1.0。停靠 #1 seq3 的近邻 id3402（fit 0.954/ov 0.538，距上次
+    # accept 仅 4.067m）本该修正 dyaw=1.816°，但被 1.0° 的速率上限拦下；放宽后
+    # fitness<=1.0 的匹配可越过速率门（其余门限/多票确认照旧）。
+    running_correction_dyaw_rate_override_fitness: 1.0
+    # ---- 静止豁免 ----
+    # 速率门默认「漂移 ∝ 里程」，但静止时里程不涨，一个固定偏差会被永远拒掉。
+    # 2026-11-18 15:57 轮就是：该段起点带 ~3.4° 偏差，8 次修正全被拒（其中 3 次发生在
+    # 停车 84s 内、odom 只动 5mm），车按错误航向走、23m 偏出约 1.3m，最后撞进右侧柱子
+    # 的检测窗而停车。打开后：确认「真的停着」（window 内平移和转角都小；原地转向不算）
+    # 时，只要 匹配质量够好 或 连续两次同向且幅度接近，就放行，仍受绝对上限。
+    # 只在静止时放宽，行进中的逻辑一字未动。
+    stationary_bypass_enable: true
+    stationary_window_sec: 2.0          # 看最近多久的 odom 轨迹
+    stationary_max_disp_m: 0.06         # 这段时间内平移小于这个 = 静止
+    stationary_max_yaw_deg: 3.0         # 且转角小于这个（原地转向会被排除）
+    stationary_max_dyaw_deg: 10.0       # 静止时单次修正的绝对上限
+    stationary_agree_tol_deg: 0.8       # 连续两次同向、差值 <= 此值 → 互证放行
+    stationary_agree_window_sec: 120.0  # 两次互证的间隔上限
+    stationary_good_fitness: 0.7        # 匹配足够好时可以一票放行
+    stationary_good_overlap: 0.60
+    # 可选绝对上限（0 = 关闭）。默认关闭：速率门已随里程缩放，固定上限会误伤
+    # 「80m 没纠过、真的漂了 5°」这种合法的大修正。
+    running_correction_max_dyaw_deg: 0.0
+    # yaw_only 尝试跳过「位置跳变门」(max_map_odom_jump_m)：yaw_only 的落地方式是
+    # 「绕机器人当前位置转」，位置按定义不动；而跳变门量的是「匹配位置 vs 预测位置」的
+    # 直线距离，在 odom 原点离车几十米的力臂下 1° 航向差就顶 1~2 m。
+    # 2026-11-14 15:26 轮实测：航向漂到 3~5° 后所有行进尝试 jump 3.4~8.5 m 全被挡，
+    # 整轮 0 采纳 → 漂大之后再也纠不回来。关掉它不放松任何现有门限：yaw 仍由
+    # running_correction_max_yaw_deg(1°) 封顶，位置本来就不落地，错配由质量门+二次确认管。
+    running_correction_skip_position_jump_gate: true
+    # 行进中角度修正的「二次确认」：真实系统性漂移在相邻两次纠正之间同号且量级接近，
+    # 而噪声序列会来回翻（实测同一轮：−0.16 / −1.70 / +0.25 / −0.37）。
+    # 打开后第一份过质量门的结果只当参照、不落地；下一份同号且差值 <= tol 才落地。
+    # 2026-11-16：IMU 零偏重标后回到「一票过门就落地」，和加严之前一样。
+    running_correction_require_consistent_yaw: false
+    running_correction_yaw_consistency_tol_deg: 0.5
+    running_correction_yaw_consistency_window_sec: 120.0
+    # 小于这个角度不做二次确认（噪声量级，落地与否都无所谓）。
+    running_correction_yaw_consistency_min_deg: 0.1
+    # 一致性过滤：静止时即使跳变门放行了小幅抖动，连续多次结果之间仍会不一致。
+    # 连续 consistency_min_samples_ 次通过门控、且 map->odom 平移散布 <= consistency_max_spread_m_
+    # 才更新发布值，否则保持旧定位；首次定位不受限、立即出车。纯判定、几乎不耗时，
+    # 只增加「要攒够 N 次一致结果」的建立延迟（静止 3s 重试 × 3 ≈ 9s 内稳定）。
+    # 0.15 是给「紧 odom 门 + 无平移搜索」时代的静止小抖动设的；开平移搜索后 GICP 每次
+    # 会在 ±0.5m 网格里收敛到略有差异的局部极小，实测散布 ~0.26m，0.15 会把稳定结果也拒掉
+    # （consistency_reject spread=0.262）。放宽到 0.40：仍要求 3 次结果彼此 ≤0.4m，对清洗车
+    # 足够紧，又放行平移搜索的正常抖动。真正防「错定位」靠跳变门 + 描述子/内点质量。
+    enable_consistency_filter: true
+    consistency_min_samples: 3
+    consistency_max_spread_m: 0.40
+    # 运动后重定位的「窗口已失效」判定：距上次采纳定位时 odom 位移超过这么多米，就说明
+    # 窗口里攒的还是「运动前」的旧解（运动期 reloc 节点直接跳过尝试、窗口不刷新），此时
+    # 新结果再准也会被判不一致——实测运动 30s 后连续 4 次 consistency_reject（spread
+    # 0.89/1.18/0.56/0.50，其中第 4 次结果离最终正确值只差 6cm），第 5 次才接受。
+    # 触发后：清空窗口 + 本次结果按「重新锚定」直接采纳（等同冷启动；跳变门/overlap 门
+    # 仍然生效）。静止时 odom 不动，判定不触发，一致性过滤对「静止抖动」的作用不变。
+    # 设 0 关闭（退回老行为：运动后也要重新攒 3 次一致）。
+    consistency_reset_odom_dist_m: 0.5
+    # 结果中位数聚合（只改「取哪个值」，不动任何门限）。
+    # 问题：同一停靠点、同一份地图、同样静止不动，两次运行发布的 map->odom 分别是
+    # +0.23° 和 +2.12°（位置 0.263m vs 0.106m）。因为每次采纳都是「单样本直接生效」，
+    # 最终值取决于这次凑巧过了几个门、最后过的是哪一个 —— 结果不唯一，跟踪效果也就不唯一
+    # （2° 的航向差会沿着后面几百米直行放大成明显左右偏）。
+    # 做法：同一次停留内攒前 result_median_window 个「过全部跳变/overlap/一致性门」的结果，
+    # 发布它们的分量中位数（x/y 逐分量中位、yaw 圆周中位）。中位数与到达顺序无关，
+    # 也对单个离群结果免疫；攒满即冻结，不再受「这次多发了一次」影响。
+    # 车动过（odom 位移 > consistency_reset_odom_dist_m）或人工重定位后开新窗口。
+    # 代价：一次停留的第 1/2 次结果发布的是「1 个/2 个的中位」（即本身/均值），
+    # 第 3 次才冻结成真正的 3 中位；停靠纠偏重试 4s × 4 次、超时 25s，够攒满。
+    enable_result_median_filter: true
+    result_median_window: 3
+    # 一致性定稿：光有中位还不够 —— 三次里两次落在错候选、一次落对时，中位跟着多数走，
+    # 结果仍然会偏；而且窗口满了但样本互相分不开时，发布值还会随下一次滑动而变。
+    # 所以再加一条「几个样本互相同意才算定稿」：
+    #   两两 x/y 距 <= result_consensus_radius_m、yaw 圆周差 <= result_consensus_yaw_deg
+    #   视为同一簇；取成员最多的簇（2:1 分裂时发布落在多数簇上，而不是两簇中间）；
+    #   簇大小 >= result_consensus_min_samples 才置 agg_finalized，之后窗口冻结、发布值不再变。
+    # 未定稿时窗口按「最近 result_median_window 个」滑动，某一次候选偏了能被后面的样本挤出去；
+    # 一直定不了稿就一直采，直到 docking_correction_timeout_sec / max_attempts 用完，
+    # 此时退回「当前最大簇的中位」——不拒绝、不影响成功率，只是把「唯一性」打了折扣。
+    # 这不是收紧门限：每个样本照旧先过 fitness/overlap/跳变/一致性四道门。
+    # 注意它防不住的：三次都「一致地」检索到同一个错地方（长直走廊自相似），
+    # 那种只能靠跳变门（有时间连续性时）拦。
+    enable_result_consensus: true
+    result_consensus_radius_m: 0.25
+    result_consensus_yaw_deg: 1.5
+    result_consensus_min_samples: 2
+    # 2026-12-17 高置信首票直接定稿（加速停靠纠偏）：
+    # 停车纠偏的第一票若本身 fitness/overlap 都很好，就不再等第二票一致/整个中位窗口，
+    # 直接置 agg_finalized 并允许立即发布；弱匹配仍按上面的两票/一致性流程。
+    # 阈值按当前 Livox 匹配分布选（12-17 日志正常首票约 fit 0.65~0.97 / ov 0.55~0.61）：
+    # 0.8/0.6 在近期日志里几乎打不中，所以取 fit<=0.9 且 overlap>=0.55；想更严可调回 0.8/0.6。
+    enable_high_confidence_first_vote_finalize: true
+    high_confidence_first_vote_max_fitness: 0.9
+    high_confidence_first_vote_min_overlap: 0.55
+    # 丢失恢复开关（默认关闭）。关闭时跳变门始终生效：始终以「当前 RViz 显示的机器人位置」
+    # （latest_map_t_odom_ × 当前 odom）为参照，候选跳变超 max_map_odom_jump_m 就拒绝、不超
+    # 就采纳，不做任何豁免；丢失靠 RViz 手动初值找回。
+    # 开启后：锚点超过 stale_recovery_timeout_sec 秒没刷新就视为丢失，跳过跳变门重新锚定。
+    # 仅在环境无歧义、且确认要「丢失后自动找回」时才开；多簇歧义环境开了会在错误簇之间来回跳。
+    enable_stale_recovery: false
+    stale_recovery_timeout_sec: 60.0
+    publish_planar_map_to_odom: true
+    constrain_registration_to_ground_vehicle: true
+    planar_map_odom_z: 0.0
+    # map->odom 平滑发布：接受重定位后不硬跳，按一阶低通(时间常数)缓动逼近目标，
+    # 避免录制/回放路径出现折点、跟踪时大幅转弯。关闭 = 回到一步到位的硬跳。
+    # 时间常数越大越平滑、但也越滞后；实测跳变 ≤1m 时 3.0s 足够，转角仍偏大可加到 5.0s。
+    enable_map_odom_smoothing: true
+    map_odom_smooth_time_constant_sec: 3.0
+
+    # 方案一：verifier 验证通过后直接发布 map->odom，绕过 TEASER 局部跟踪。
+    publish_map_to_odom: true
+    # 黄线避让已知横向位移：只改“发布出去”的 map->odom，内部 latest_map_t_odom_ 仍是真实位姿。
+    # 依据 2026-12-01 09:26 轮第三直道：稳定段 cte 中位数约 -1.53 m（车在路径右侧），
+    # 该直道方向约 +1.17°，左法向 ≈ (-0.020, +0.9998)，故 map 系修正 (-0.031, +1.500) m。
+    # 只在门控段号 3 且避让 active 后启用；60 s 渐入、2 s 渐出，避免 TF 跳变。
+    # 没有门控/避让节点时收不到段号/active 消息，armed 保持 false，不会生效。
+    # 动态 offset 已改到 path_follower 的 avoid_measured_offset_*（按每次避让实测 Δcte）。
+    # 这里是固定 TF 偏移，只作为备用；默认关闭，避免和动态补偿叠加。
+    yellow_offset_enable: false
+    yellow_offset_x: -0.031
+    yellow_offset_y: 1.500
+    yellow_offset_segments: "3"
+    yellow_offset_segment_topic: /yellow_line_segment_gate/segment
+    yellow_offset_active_topic: /yellow_line_avoid/active
+    yellow_offset_arm_on_active: true
+    yellow_offset_ramp_in_sec: 60.0
+    yellow_offset_ramp_out_sec: 2.0
+
+    # 动态横向冻结（B，2026-12-01 用户定稿）：避让 active 时冻结发布位姿的横向分量，
+    # 之后持续从发布的 map->odom 扣 lat_offset；每换一条直道（门控段号变化）清零刷新。
+    # 横向位移用“原始 map->base”在段法向上的投影测量，不改内部定位估计。
+    # 下游（path_follower/门控/停靠/RViz）都用这个修正后的 TF 位姿。
+    yellow_lat_freeze_enable: true
+    yellow_lat_normal_topic: /yellow_line_segment_gate/normal
+    yellow_lat_max_m: 4.0
+    # 不再仅发布一次性种子；verifier 持续发布 map->odom TF。
+    publish_localization_seed: false
+    localization_seed_topic: /fastlio_nav2/bevplace/local_tracking_seed
+    # TEASER 局部跟踪 status 主题：非空时 verifier 收到 TEASER accept 后停发 map->odom 交棒。
+    # 默认空（纯方案一）；方案二由 launch 覆盖为 /fastlio_nav2/bevplace/local_tracking/status。
+    local_tracking_status_topic: ""
+    map_odom_publish_period_sec: 0.05
+    publish_debug_clouds: true

@@ -157,6 +157,44 @@ public:
     source_up_axis_ = declare_parameter<std::string>("source_up_axis", "y");
     source_up_sign_ = declare_parameter<double>("source_up_sign", 1.0);
 
+    // 三轴也可以写成一个字符串传进来，例如 "x,y,z" / "1,1,1"。
+    // 原因：launch 生成的 params 文件里裸写的 y 会被 YAML 1.1 当成布尔 true，
+    // 报 "parameter is of type bool, setting it to string is not allowed"。
+    // 传 "x,y,z" 这种带逗号的字符串不会触发该问题。
+    const auto split_axes = [](const std::string & text) {
+        std::vector<std::string> parts;
+        std::string current;
+        for (const char ch : text) {
+          if (ch == ',' || ch == ' ' || ch == ';') {
+            if (!current.empty()) { parts.push_back(current); current.clear(); }
+          } else {
+            current.push_back(ch);
+          }
+        }
+        if (!current.empty()) { parts.push_back(current); }
+        return parts;
+      };
+    const std::string axes_order = declare_parameter<std::string>("source_axes_order", "");
+    const std::string axes_signs = declare_parameter<std::string>("source_axes_signs", "");
+    if (!axes_order.empty()) {
+      const auto parts = split_axes(axes_order);
+      if (parts.size() != 3) {
+        throw std::runtime_error("source_axes_order 需要 3 个轴，例如 x,y,z");
+      }
+      source_forward_axis_ = parts[0];
+      source_left_axis_ = parts[1];
+      source_up_axis_ = parts[2];
+    }
+    if (!axes_signs.empty()) {
+      const auto parts = split_axes(axes_signs);
+      if (parts.size() != 3) {
+        throw std::runtime_error("source_axes_signs 需要 3 个数，例如 -1,-1,1");
+      }
+      source_forward_sign_ = std::stod(parts[0]);
+      source_left_sign_ = std::stod(parts[1]);
+      source_up_sign_ = std::stod(parts[2]);
+    }
+
     if (session_dir_.empty()) {
       throw std::runtime_error("session_dir is required");
     }

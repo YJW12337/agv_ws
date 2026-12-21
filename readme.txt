@@ -130,6 +130,8 @@ ros2 run keyboard_control keyboard_control
 # ============================================================================
 # 1. 离线预处理: 在线 SLAM → 后处理 → 导航可用地图
 # ============================================================================
+# 传感器两套版本 (RSAIRY / Livox MID-360S): 完整对照启动顺序见 1.5 节;
+# 本节 A/B 步骤默认按旧版 RSAIRY 写。
 #
 # 整个流程分两大阶段:
 #   A. 在线 SLAM 采集 (在机器人上遥控走一遍)
@@ -214,6 +216,232 @@ ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py \
 # 产出: raycast_occupancy_grid.yaml + raycast_occupancy_grid.pgm
 
 # 完成! 现在可以跑导航了.
+
+
+
+# ============================================================================
+# 1.5 两套传感器完整流程: RSAIRY(旧) / Livox MID-360S(新)
+# ============================================================================
+#
+# 两套并存, 旧文件一行未改, 按启动参数/配置选版本:
+#   版本 A  RSAIRY   : rslidar_sdk, 话题 /rslidar_points + /rslidar_imu_data,
+#                      地图坐标 z 前 / x 左 / y 上
+#   版本 B  Livox    : livox_ros_driver2, 话题 /livox/lidar(CustomMsg) + /livox/imu,
+#                      雷达装车体顶部中间 (x 前 / y 左 / z 上), 地图坐标 ROS 标准
+#
+# 差异速查 (其余步骤完全相同):
+#   建图 launch      A: rsairy_mapping.launch.py      B: mid360_mapping.launch.py
+#   FAST-LIO 配置    A: rsairy.yaml                   B: mid360_top_center.yaml
+#   B2 BEV 数据集    A: 默认                          B: 加 --source-* x/y/z 符号全 +1
+#   B3 几何验证      A: 默认                          B: loop_geometric_verifier_livox.yaml + 轴参数
+#   B5 动态剔除      A: 默认                          B: dynamic_map_cleaner_livox.yaml
+#   B6 高程图        A: 默认                          B: elevation_map_builder_livox.yaml
+#   B7 栅格          A: 默认                          B: raycast_occupancy_grid_livox.yaml
+#   关键帧/位姿图/地图产物/session 结构: 两套完全相同
+#
+# 改过代码或新增配置后先重编译并 source:
+#   cd ~/cleaner && colcon build --symlink-install --packages-select \
+#     fast_lio fastlio_loop_backend fastlio_nav2_localization fastlio_robot_description
+#   source install/setup.bash
+
+# ----------------------------------------------------------------------------
+# 1.5.1 准备工作 (两套完全相同, 每个终端都要执行)
+# ----------------------------------------------------------------------------
+cd ~/cleaner
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export ROS_LOCALHOST_ONLY=1
+export CYCLONEDDS_URI=file:///home/yu/cleaner/src/fastlio_nav2_localization/config/cyclonedds_localhost.xml
+
+df -h /home/yu          # 磁盘: 长跑关键帧很吃盘 (12-05 写满导致停车)
+
+# CAN + 底盘 (遥控建图需要)
+sudo ip link set can0 down
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+ros2 run turn_on_robot turn_on_robot --ros-args -p publish_tf:=false
+
+# 键盘遥控 (另一个终端, 环境同上)
+ros2 run keyboard_control keyboard_control
+
+# ----------------------------------------------------------------------------
+# 1.5.2 版本 A: RSAIRY 建图启动
+# ----------------------------------------------------------------------------
+SESSION=mapping_sessions/$(date +%Y-%m-%d_%H-%M-%S)
+echo $SESSION
+ros2 launch fast_lio rsairy_mapping.launch.py output_dir:=$SESSION
+
+# 启动 10 秒内应看到:
+#   rslidar_sdk: 点云开始发布
+#   [FAST-LIO IMU init done] + Initialize the map kdtree
+#   [keyframe_saver_node]: Saved keyframe 000000 (first): points=...
+
+# ----------------------------------------------------------------------------
+# 1.5.3 版本 B: Livox MID-360S 建图启动
+# ----------------------------------------------------------------------------
+# 驱动网络配置在 src/livox_ros_driver2/config/MID360s_config.json:
+#   本机 eno1 = 192.168.1.50, 雷达 = 192.168.1.133
+# 前置检查 (另一个终端, 环境同上):
+ros2 topic hz /livox/lidar       # 期望 ~10 Hz
+ros2 topic hz /livox/imu         # 期望 ~200 Hz
+
+SESSION=mapping_sessions/$(date +%Y-%m-%d_%H-%M-%S)
+echo $SESSION
+ros2 launch fast_lio mid360_mapping.launch.py output_dir:=$SESSION
+# 无显示器/远程: 加 rviz:=false
+
+# 启动 10 秒内应看到:
+#   livox_lidar_publisher: successfully enable Livox Lidar imu, ip: 192.168.1.133
+#   [FAST-LIO IMU init done] mean_acc=[...0.997...] grav=[... -9.8](z 轴向上)
+#   [keyframe_saver_node]: Saved keyframe 000000 (first): points=...
+
+# ----------------------------------------------------------------------------
+# 1.5.4 建图操作要点 (两套相同)
+# ----------------------------------------------------------------------------
+#   1. 全程速度 <= 0.1 m/s
+#   2. 拐角/坡道处原地转, 有条件时车头横向扫一段
+#   3. 走闭合回环; 每走一小圈回到起点闭合一次
+#   4. 坡道上下各慢扫一遍
+#   走完 Ctrl+C (不要 kill -9 整个 launch, 会留孤儿进程)
+
+# ----------------------------------------------------------------------------
+# 1.5.5 建图后检查 (两套相同)
+# ----------------------------------------------------------------------------
+ls -l $SESSION
+ls $SESSION/keyframes | wc -l          # 关键帧数 (0.5m 或 15° 一个)
+tail -3 $SESSION/poses_raw.txt
+ls $SESSION/log
+head -3 $SESSION/log/fastlio_runtime_log.csv
+pgrep -af 'livox_ros_driver2_node|rslidar_sdk_node|fastlio_mapping'   # 期望为空
+
+# 可选: 先重建点云看质量 (两套相同)
+ros2 launch fastlio_loop_backend map_rebuilder_launch.py \
+  session_dir:=$SESSION poses_file:=poses_raw.txt output_pcd:=raw_map.pcd
+
+# ----------------------------------------------------------------------------
+# 1.5.6 离线后处理 8 步
+# ----------------------------------------------------------------------------
+# 建议在 GPU 工作站跑; 在机器人上跑会慢 (B2/B3 需要 CUDA PyTorch).
+cd ~/cleaner
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+SESSION=mapping_sessions/2026-XX-XX_XX-XX-XX      # 换成实际 session
+# 注意: 下面所有 config:= 都写成绝对路径, 不再依赖这两个变量。
+# 曾经的坑: 从 B6 开始复制命令、没先执行变量定义时, $LOOP_SHARE 为空,
+# 路径变成 /config/xxx_livox.yaml, launch 只打一句
+#   [WARNING] Parameter file path is not a file: /config/xxx_livox.yaml
+# 然后照常启动, 用默认的 RSAIRY 轴参数跑完 —— 不会报错, 但产物是错的(2D 图会成一条长条)。
+LOOP_SHARE=$(ros2 pkg prefix fastlio_loop_backend)/share/fastlio_loop_backend
+NAV_SHARE=$(ros2 pkg prefix fastlio_nav2_localization)/share/fastlio_nav2_localization
+
+# ---- B1 原始位姿拼图 (两套相同) ----
+ros2 launch fastlio_loop_backend map_rebuilder_launch.py \
+  session_dir:=$SESSION poses_file:=poses_raw.txt output_pcd:=raw_map.pcd
+
+# ---- B2 BEVPlace 数据集 ----
+# A RSAIRY (轴用默认 z/x/y, 符号 -1/-1/+1):
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION \
+  --poses-file poses_raw.txt \
+  --output-dir $SESSION/bevplace_prepared_accum2 \
+  --accumulate-neighbor-keyframes 2
+# B Livox (轴必须显式给 x/y/z, 符号全 +1; 否则 BEV 图错):
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION \
+  --poses-file poses_raw.txt \
+  --output-dir $SESSION/bevplace_prepared_accum2 \
+  --accumulate-neighbor-keyframes 2 \
+  --ceiling-z-m 3.0 \
+  --source-forward-axis x --source-left-axis y --source-up-axis z \
+  --source-forward-sign 1 --source-left-sign 1 --source-up-sign 1
+# 若目录里已有旧 manifest, 先 rm -rf $SESSION/bevplace_prepared_accum2
+
+# ---- B3 BEVPlace 回环 + GICP 验证 + 位姿图优化 ----
+# A RSAIRY:
+ros2 launch fastlio_loop_backend bevplace_offline_loop_launch.py \
+  session_dir:=$SESSION run_optimizer:=true
+# B Livox:
+ros2 launch fastlio_loop_backend bevplace_offline_loop_launch.py \
+  session_dir:=$SESSION \
+  config:=$HOME/cleaner/install/fastlio_loop_backend/share/fastlio_loop_backend/config/loop_geometric_verifier_livox.yaml \
+  source_forward_axis:=x source_left_axis:=y source_up_axis:=z \
+  source_forward_sign:=1.0 source_left_sign:=1.0 source_up_sign:=1.0 \
+  run_optimizer:=true
+# 产出: poses_optimized.txt + loop_edges_bevplace_A_all*.txt
+# 候选为 0 时不会崩: 优化器按零回环输出 poses_optimized = 原始位姿 (会打 WARN)
+
+# ---- B4 用优化后位姿重建地图 (两套相同) ----
+ros2 launch fastlio_loop_backend corrected_map_builder_launch.py session_dir:=$SESSION
+
+# ---- B5 动态物体剔除 ----
+# A RSAIRY:
+ros2 launch fastlio_loop_backend dynamic_map_cleaner_launch.py \
+  session_dir:=$SESSION poses_file:=poses_optimized.txt
+# B Livox:
+ros2 launch fastlio_loop_backend dynamic_map_cleaner_launch.py \
+  session_dir:=$SESSION poses_file:=poses_optimized.txt \
+  config:=$HOME/cleaner/install/fastlio_loop_backend/share/fastlio_loop_backend/config/dynamic_map_cleaner_livox.yaml
+# 产出: red_yellow_removed_map.pcd / voxel_probability_map.* / dynamic_voxels.csv
+# 注意: 该节点按 poses + keyframes 自行重建, 没有 input_pcd 参数
+
+# ---- B6 高程图 -> Nav2 静态栅格 ----
+# A RSAIRY:
+ros2 launch fastlio_loop_backend elevation_map_builder_launch.py \
+  session_dir:=$SESSION input_pcd:=red_yellow_removed_map.pcd
+# B Livox:
+ros2 launch fastlio_loop_backend elevation_map_builder_launch.py \
+  session_dir:=$SESSION input_pcd:=red_yellow_removed_map.pcd \
+  config:=$HOME/cleaner/install/fastlio_loop_backend/share/fastlio_loop_backend/config/elevation_map_builder_livox.yaml
+# 产出: elevation_nav2_static_map.yaml/.pgm
+
+# ---- B7 (可选) Raycast 占据栅格 ----
+# A RSAIRY:
+ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py session_dir:=$SESSION
+# B Livox (地面先验 -0.50, 雷达实测离地约 0.50m):
+ros2 launch fastlio_nav2_localization raycast_occupancy_grid_launch.py \
+  session_dir:=$SESSION \
+  config:=$HOME/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/raycast_occupancy_grid_livox.yaml
+
+# ---- B8 导航用 BEV 库 (必须用优化后位姿重建) ----
+# A RSAIRY:
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION --poses-file poses_optimized.txt \
+  --output-dir $SESSION/bevplace_prepared_accum2 --accumulate-neighbor-keyframes 2
+# B Livox:
+python3 src/fastlio_nav2_localization/scripts/bevplace_prepare_dataset.py \
+  --session-dir $SESSION --poses-file poses_optimized.txt \
+  --output-dir $SESSION/bevplace_prepared_accum2 --accumulate-neighbor-keyframes 2 \
+  --ceiling-z-m 3.0 \
+  --source-forward-axis x --source-left-axis y --source-up-axis z \
+  --source-forward-sign 1 --source-left-sign 1 --source-up-sign 1
+# Livox 运行时用 B_no_ceiling 变体（ceiling_z_m=3.0）：库和查询都裁掉 >3m 的天花板，
+# 所以描述子要抽 B_no_ceiling 目录；RSAIRY 仍用 A_all（如果要换回 A_all 就改上面 --bev-dir）。
+# 重要: 上面 prepare 只重写 bev_imgs + manifest, **不会更新 descriptors_bevplace.npz**。
+# 运行时 bevplace 节点要求 manifest 和 descriptors 是同一批图算出来的, 否则检索退化。
+# 所以重建完库必须再抽一次描述子 (GPU, 3572 帧约 5~6 分钟; 不抽就会用到旧位姿算的描述子):
+
+cd /home/yu/cleaner
+.venv/bevplace/bin/python src/fastlio_nav2_localization/scripts/bevplace_extract_descriptors.py \
+  --bev-dir mapping_sessions/2026-12-15_10-29-08/bevplace_prepared_accum2/B_no_ceiling \
+  --checkpoint CNN_weight/model_best.pth.tar \
+  --bevplace-code-dir src/fastlio_nav2_localization/scripts
+
+# 不做这步会出现「匹配成功但位置错 3~8 m」
+
+# ---- 产物检查 ----
+ls -lh $SESSION/*.pcd $SESSION/poses_optimized.txt
+grep -c "" $SESSION/loop_edges_bevplace_A_all.txt
+# 打开 elevation_nav2_static_map.pgm 看墙体连续; 若整张镜像/旋转 90°, 说明轴参数用错了版本
+
+# ----------------------------------------------------------------------------
+# 1.5.7 常见错误
+# ----------------------------------------------------------------------------
+#   bind failed / Init lds lidar fail        -> MID360s_config.json 的 host_ip 不是本机网口 IP
+#   Can not get index, lidar type:8          -> 雷达 IP 不对 (查 arp), 现为 192.168.1.133
+#   没有 /livox/lidar                        -> 上一轮驱动残留占用端口, pgrep 后 kill
+#   关键帧不涨                               -> 车没动 (0.5m/15° 才存一帧) 或 /Odometry 没发
+#   B3 优化器 exit -6                        -> 旧版本 bug, 现已改成 WARN + 正常退出
+#   地图镜像/旋转 90°                        -> 离线配置用了另一套传感器的轴参数
 
 
 # ============================================================================
@@ -353,6 +581,26 @@ ros2 run turn_on_robot turn_on_robot --ros-args -p publish_tf:=false
 ros2 launch fastlio_nav2_localization nav2_bevplace_fastlio_odom_launch.py \
   session_dir:=mapping_sessions/<session_name>
 
+览沃雷达版本
+ros2 launch fastlio_nav2_localization nav2_bevplace_fastlio_odom_launch.py \
+  session_dir:=mapping_sessions/2026-12-15_10-29-08 \
+  robot_launch:=$HOME/cleaner/install/fastlio_robot_description/share/fastlio_robot_description/launch/mid360_robot_state_publisher_launch.py \
+  fastlio_launch:=$HOME/cleaner/install/fast_lio/share/fast_lio/launch/mid360_mapping.launch.py \
+  fastlio_config:=$HOME/cleaner/install/fast_lio/share/fast_lio/config/mid360_top_center.yaml \
+  odom_bridge_config:=$HOME/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/fastlio_odom_bridge_mid360.yaml \
+  config:=$HOME/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/bevplace_relocalization_livox.yaml \
+  local_tracking_config:=$HOME/cleaner/install/fastlio_nav2_localization/share/fastlio_nav2_localization/config/teaser_feature_relocalization_livox.yaml \
+  start_imu_republish:=false \
+  pointcloud_topic:=/cloud_registered_imu \
+  source_axes_order:=x,y,z source_axes_signs:=1,1,1 \
+  manual_pose_search_enable:=true
+# 测试功能「RViz 手动给位置 → 8m 内关键帧搜索 + GICP 验证」：在启动命令末尾加
+#   manual_pose_search_enable:=true
+# 然后在 RViz 用 2D Pose Estimate 点一个粗位置（±8m 即可）。verifier 不再直接采纳
+# /initialpose，而是由 BEVPlace 节点以点击位置为圆心检索附近关键帧，经 small_gicp
+# 验证通过后才平滑更新 map->odom；日志见 /fastlio_nav2/bevplace/status 中的
+# manual_pose_search start/attempt/accept。半径等参数在 bevplace_relocalization_livox.yaml
+# 的 manual_pose_search_*（默认 8m）。不加该参数时保持旧行为（verifier 直接采纳点击位姿）。
 # 注意: 别同时开两份 launch / 手动再起一个 bevplace 节点. 同名节点会叠在一起各自
 #       加载一遍模型, 内存翻倍, 而且点云订阅被拆散后更容易报「定位点云断流」.
 #
@@ -548,7 +796,9 @@ ros2 service call /path_recorder/get_path  std_srvs/srv/Trigger "{}"   # 查看�
 
 ros2 run fastlio_nav2_localization path_joiner_node.py \
   recorded_path_A.yaml recorded_path_B.yaml recorded_path_C.yaml \
-  -o joined_path.yaml
+  --dock dock_A.yaml --dock dock_B.yaml --dock dock_C.yaml \
+  -o joined_path.yaml \
+  --dock-out joined_dock_points.yaml
 
 # 拼接方式 --mode (默认 auto):
 #   auto      全是 map 坐标 → none; 含 odom → chained (odom 是每次开机新建的世界帧,
@@ -1322,3 +1572,7 @@ ros2 service call /path_joiner/join_to fastlio_nav2_localization/srv/JoinPaths \
 grep "bevplace_verifier drift" ~/.ros/log/bevplace_registration_verifier_node_*.log | tail -6
 
 ros2 service call /yellow_line_detector/save_sample std_srvs/srv/Trigger
+
+ros2 launch orbbec_camera astra.launch.py depth_registration:=true
+
+

@@ -24,6 +24,12 @@ def generate_launch_description():
     config = LaunchConfiguration("config")
     optimizer_config = LaunchConfiguration("optimizer_config")
     run_optimizer = LaunchConfiguration("run_optimizer")
+    source_forward_axis = LaunchConfiguration("source_forward_axis")
+    source_left_axis = LaunchConfiguration("source_left_axis")
+    source_up_axis = LaunchConfiguration("source_up_axis")
+    source_forward_sign = LaunchConfiguration("source_forward_sign")
+    source_left_sign = LaunchConfiguration("source_left_sign")
+    source_up_sign = LaunchConfiguration("source_up_sign")
 
     candidate_file = "loop_edges_bevplace_A_all.txt"
     verified_file = "loop_edges_bevplace_A_all_verified.txt"
@@ -37,6 +43,12 @@ def generate_launch_description():
             "--session-dir", session_dir,
             "--variant", "A_all",
             "--checkpoint", checkpoint,
+            "--source-forward-axis", source_forward_axis,
+            "--source-left-axis", source_left_axis,
+            "--source-up-axis", source_up_axis,
+            "--source-forward-sign", source_forward_sign,
+            "--source-left-sign", source_left_sign,
+            "--source-up-sign", source_up_sign,
         ],
         output="screen",
     )
@@ -115,6 +127,14 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "run_optimizer", default_value="true", description="验证完成后运行离线位姿图优化。"
         ),
+        # 地图坐标约定（建 BEV 库时用）。默认是 RSAIRY 历史地图（z 前 / x 左 / y 上）；
+        # Livox MID-360S 建的新图传 x/y/z 且符号全 +1。
+        DeclareLaunchArgument("source_forward_axis", default_value="z"),
+        DeclareLaunchArgument("source_left_axis", default_value="x"),
+        DeclareLaunchArgument("source_up_axis", default_value="y"),
+        DeclareLaunchArgument("source_forward_sign", default_value="-1.0"),
+        DeclareLaunchArgument("source_left_sign", default_value="-1.0"),
+        DeclareLaunchArgument("source_up_sign", default_value="1.0"),
         generate_candidates,
         RegisterEventHandler(
             OnProcessExit(

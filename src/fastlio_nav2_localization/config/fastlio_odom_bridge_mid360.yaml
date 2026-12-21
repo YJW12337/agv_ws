@@ -1,0 +1,98 @@
+fastlio_odom_to_base_node:
+  ros__parameters:
+    # ============================================================
+    # Livox MID-360S · 车体顶部中间安装版（版本 B，2026-12-10）
+    #
+    # 旧 RSAIRY 版本见同目录 fastlio_odom_bridge.yaml，两个文件互不影响，
+    # 启动时用 odom_bridge_config 参数选版本。
+    #
+    # 与旧版的差别只有两处：
+    #   1) 轴向：Livox 原生就是 x 前 / y 左 / z 上，映射改成恒等；
+    #      旧版 RSAIRY 是 z 前 / x 左 / y 上，所以带 -1 和换轴。
+    #   2) 安装偏移：雷达在车体顶部中间，相对 base_link
+    #      x=0, y=+0.005m（左偏 0.5cm）, z=+0.30m，姿态与 base_link 一致。
+    # ============================================================
+    # FAST-LIO 当前 checkout 默认发布 camera_init -> body。
+    # 这里把 body 视为内置 IMU 坐标系，再用 base_link -> imu_link 外参换算到底盘中心。
+    fastlio_odom_topic: /Odometry
+    fastlio_odom_frame: camera_init
+    fastlio_body_frame: body
+    # 仅当这些 frame 与 fastlio_body_frame 在同一物理坐标系时才可作为别名。
+    # 若 Odometry child_frame_id 是 aft_mapped 且存在独立外参，应改 fastlio_body_frame，
+    # 并在下面配置 fastlio_pose_frame/base_to_pose_*，不要只把它加入别名。
+    # 默认不配置别名；如确有同一物理坐标系的历史 frame 名称，可在自定义 YAML 中设置
+    # fastlio_body_frame_aliases: ["实际别名"]。
+
+    # Nav2 推荐的连续局部里程计链路。
+    odom_frame: odom
+    base_frame: base_link
+    imu_frame: imu_link
+    output_odom_topic: /fastlio_nav2/odom
+    publish_tf: true
+    publish_odom: true
+    # Nav2/RViz 默认使用系统时间；FAST-LIO/RoboSense 的原始 stamp 可能是雷达运行时间。
+    # 输出给定位和导航的 odom、TF、点云统一重打系统时间，避免 TF_OLD_DATA 和 RViz 只显示 map-frame 点云。
+    restamp_outputs_with_ros_time: true
+    # Odometry pose 实际对应的传感器坐标系。默认 body 与 imu_link 共点；
+    # 其他实体帧（例如 aft_mapped）必须配置该帧相对 base_link 的真实 TF/参数外参。
+    fastlio_pose_frame: imu_link
+    base_to_pose_source: tf
+    base_to_pose_x: 0.0
+    base_to_pose_y: 0.005
+    base_to_pose_z: 0.30
+    base_to_pose_roll: 0.0
+    base_to_pose_pitch: 0.0
+    base_to_pose_yaw: 0.0
+
+    # Livox MID-360S 原生坐标：x 前、y 左、z 上，和 ROS/Nav2 一致 → 恒等映射。
+    # 对比旧版 RSAIRY：z 前、x 左、y 上，两个轴带 -1。
+    fastlio_source_forward_axis: "x"
+    fastlio_source_left_axis: "y"
+    fastlio_source_up_axis: "z"
+    fastlio_source_forward_sign: 1.0
+    fastlio_source_left_sign: 1.0
+    fastlio_source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    fastlio_input_already_ros_frame: true
+    fastlio_vertical_axis: "z"
+    fastlio_lateral_axis_sign: 1.0
+
+    # 优先从 robot_state_publisher 的静态 TF 读取 base_link -> imu_link。
+    # 若临时不启动 robot_state_publisher，可把 base_to_imu_source 改成 parameters。
+    # 下面的数值必须和 URDF 的 sensor_x/sensor_y/sensor_z、imu_* 保持一致，
+    # 否则 TF 与桥接会差一个安装量（启动时两者应相差 <1mm）。
+    base_to_imu_source: tf
+    tf_lookup_timeout_sec: 0.05
+    base_to_imu_x: 0.0
+    base_to_imu_y: 0.005
+    base_to_imu_z: 0.30
+    base_to_imu_roll: 0.0
+    base_to_imu_pitch: 0.0
+    base_to_imu_yaw: 0.0
+
+    # 可选：把 FAST-LIO body 系点云转换成 ROS 轴并发布为 imu_link frame，便于后续定位包使用标准 TF 树。
+    republish_body_cloud: true
+    input_cloud_topic: /cloud_registered_body
+    output_cloud_topic: /cloud_registered_imu
+    republished_cloud_frame: imu_link
+
+    # 正式导航要求输入 frame 与配置一致，避免把 aft_mapped 等不同物理帧误当作 imu_link。
+    strict_input_frames: true
+
+    # 默认从已完成外参补偿的连续 odom->base_link 位姿计算 Nav2 所需速度。
+    # input 仅用于已验证 FAST-LIO twist 语义正确的历史链路；zero 只用于 TF 调试。
+    twist_source: pose_difference
+    twist_min_dt_sec: 0.02
+    twist_max_dt_sec: 0.50
+    twist_max_linear_mps: 3.0
+    twist_max_angular_radps: 4.0
+    twist_linear_stddev_mps: 0.08
+    twist_angular_stddev_radps: 0.15
+    # 原始 FAST-LIO stamp 默认可能是雷达时间，不能直接与系统时间相减。
+    # 若上游确认它已经是系统 ROS 时间，可打开 age 检测，并按需要拒绝过期位姿。
+    input_stamp_is_ros_time: false
+    max_input_stamp_age_sec: 0.50
+    reject_stale_input_odom: false
+    max_odom_receive_gap_sec: 0.50
+    # 兼容旧参数；新配置应使用 twist_source。
+    copy_twist: false

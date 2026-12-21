@@ -235,6 +235,14 @@ double prior_map_anchor_delay_sec = 60.0;
 // FAST-LIO 的点到面残差会自己把这个 z 差收敛掉（代价是 odom 的 z 平移约 -1.3m，
 // 对 2D 导航无影响），填这个参数可以让它一开始就对齐、避免那段收敛过程。
 double prior_map_z_offset_m = 0.0;
+// 先验地图 PCD 轴线约定：旧 RSAIRY 图是 Z前(-)/X左(-)/Y上(+)，
+// Livox 新图是 x前/y左/z上（恒等）。默认保持旧 RSAIRY 行为不变。
+std::string prior_map_source_forward_axis = "z";
+double prior_map_source_forward_sign = -1.0;
+std::string prior_map_source_left_axis = "x";
+double prior_map_source_left_sign = -1.0;
+std::string prior_map_source_up_axis = "y";
+double prior_map_source_up_sign = 1.0;
 // 先验地图 PCD 体积上限：超了直接拒绝，避免在 Jetson 上把内存吃爆
 // （red_yellow_removed_map.pcd 有 770MB / 2400 万点，不适合直接喂 FAST-LIO）。
 double prior_map_max_file_mb = 300.0;
@@ -482,6 +490,15 @@ bool try_apply_prior_map()
     std::unordered_map<VoxelKey, Eigen::Vector3d, VoxelHash> voxels;
     voxels.reserve(raw->size() / 2 + 1);
     size_t skipped_nan = 0, skipped_far = 0;
+    auto axis_index = [](const std::string & name, int fallback) {
+        if (name == "x" || name == "X") return 0;
+        if (name == "y" || name == "Y") return 1;
+        if (name == "z" || name == "Z") return 2;
+        return fallback;
+    };
+    const int fwd_axis = axis_index(prior_map_source_forward_axis, 2);
+    const int left_axis = axis_index(prior_map_source_left_axis, 0);
+    const int up_axis = axis_index(prior_map_source_up_axis, 1);
     for (const auto & p : raw->points)
     {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
@@ -489,10 +506,14 @@ bool try_apply_prior_map()
             ++skipped_nan;
             continue;
         }
-        // 轴线约定：PCD 世界系（Z 朝前 / X 朝右 / Y 朝上）→ REP-103 map 系。
-        // 必须与 verifier 载入同一个 PCD 时用的 source_forward_axis=z(-)、
-        // source_left_axis=x(-)、source_up_axis=y(+) 保持一致。
-        const Eigen::Vector3d p_map(-p.z, -p.x, p.y);
+        // 轴线约定（可配置）：
+        //   旧 RSAIRY 默认：PCD 世界系 Z朝前(-) / X朝左(-) / Y朝上(+) → map (x,y,z)；
+        //   Livox 新图：x前/y左/z上，参数里设 source_*_axis=x/y/z, sign=+1。
+        const double raw_xyz[3] = {p.x, p.y, p.z};
+        const Eigen::Vector3d p_map(
+            prior_map_source_forward_sign * raw_xyz[fwd_axis],
+            prior_map_source_left_sign * raw_xyz[left_axis],
+            prior_map_source_up_sign * raw_xyz[up_axis]);
         // z_offset_m：地图系地面与 odom 系地面的高度差补偿（odom 重力对齐，z 朝上，
         // 所以只在 odom 的 z 上加）。本 session 地面在 map z≈-1.77，实时点云地面在
         // odom z≈-0.3~-0.5，不补的话首帧要等点到面残差把 ~1.3m 的 z 差收敛掉。
@@ -1371,6 +1392,14 @@ public:
         this->declare_parameter<int>("preprocess.scan_line", 16);
         this->declare_parameter<int>("preprocess.timestamp_unit", US);
         this->declare_parameter<int>("preprocess.scan_rate", 10);
+        // 车体自身结构扇区掩膜（默认关闭）：方位 [az_min,az_max]°、仰角 [el_min,el_max]° 且
+        // 距离 < max_range 的点直接丢弃。用于剔除随车固定的近距结构（如雷达安装座）。
+        this->declare_parameter<bool>("preprocess.self_mask_enable", false);
+        this->declare_parameter<double>("preprocess.self_mask_az_min_deg", 145.0);
+        this->declare_parameter<double>("preprocess.self_mask_az_max_deg", 225.0);
+        this->declare_parameter<double>("preprocess.self_mask_el_min_deg", -12.0);
+        this->declare_parameter<double>("preprocess.self_mask_el_max_deg", 18.0);
+        this->declare_parameter<double>("preprocess.self_mask_max_range", 0.35);
         this->declare_parameter<int>("point_filter_num", 2);
         this->declare_parameter<bool>("feature_extract_enable", false);
         this->declare_parameter<bool>("scan_to_map_enable", true);
@@ -1411,6 +1440,12 @@ public:
         this->declare_parameter<double>("prior_map.max_radius_m", 60.0);
         this->declare_parameter<double>("prior_map.anchor_delay_sec", 60.0);
         this->declare_parameter<double>("prior_map.z_offset_m", 0.0);
+        this->declare_parameter<string>("prior_map.source_forward_axis", "z");
+        this->declare_parameter<double>("prior_map.source_forward_sign", -1.0);
+        this->declare_parameter<string>("prior_map.source_left_axis", "x");
+        this->declare_parameter<double>("prior_map.source_left_sign", -1.0);
+        this->declare_parameter<string>("prior_map.source_up_axis", "y");
+        this->declare_parameter<double>("prior_map.source_up_sign", 1.0);
         this->declare_parameter<double>("prior_map.max_file_mb", 300.0);
         this->declare_parameter<int>("pcd_save.interval", -1);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
@@ -1445,6 +1480,12 @@ public:
         this->get_parameter_or<int>("preprocess.scan_line", p_pre->N_SCANS, 16);
         this->get_parameter_or<int>("preprocess.timestamp_unit", p_pre->time_unit, US);
         this->get_parameter_or<int>("preprocess.scan_rate", p_pre->SCAN_RATE, 10);
+        this->get_parameter_or<bool>("preprocess.self_mask_enable", p_pre->self_mask_enable, false);
+        this->get_parameter_or<double>("preprocess.self_mask_az_min_deg", p_pre->self_mask_az_min_deg, 145.0);
+        this->get_parameter_or<double>("preprocess.self_mask_az_max_deg", p_pre->self_mask_az_max_deg, 225.0);
+        this->get_parameter_or<double>("preprocess.self_mask_el_min_deg", p_pre->self_mask_el_min_deg, -12.0);
+        this->get_parameter_or<double>("preprocess.self_mask_el_max_deg", p_pre->self_mask_el_max_deg, 18.0);
+        this->get_parameter_or<double>("preprocess.self_mask_max_range", p_pre->self_mask_max_range, 0.35);
         this->get_parameter_or<int>("point_filter_num", p_pre->point_filter_num, 2);
         this->get_parameter_or<bool>("feature_extract_enable", p_pre->feature_enabled, false);
         this->get_parameter_or<bool>("scan_to_map_enable", scan_to_map_enable_, true);
@@ -1500,6 +1541,12 @@ public:
         this->get_parameter_or<double>("prior_map.max_radius_m", prior_map_max_radius_m, 60.0);
         this->get_parameter_or<double>("prior_map.anchor_delay_sec", prior_map_anchor_delay_sec, 60.0);
         this->get_parameter_or<double>("prior_map.z_offset_m", prior_map_z_offset_m, 0.0);
+        this->get_parameter_or<string>("prior_map.source_forward_axis", prior_map_source_forward_axis, "z");
+        this->get_parameter_or<double>("prior_map.source_forward_sign", prior_map_source_forward_sign, -1.0);
+        this->get_parameter_or<string>("prior_map.source_left_axis", prior_map_source_left_axis, "x");
+        this->get_parameter_or<double>("prior_map.source_left_sign", prior_map_source_left_sign, -1.0);
+        this->get_parameter_or<string>("prior_map.source_up_axis", prior_map_source_up_axis, "y");
+        this->get_parameter_or<double>("prior_map.source_up_sign", prior_map_source_up_sign, 1.0);
         this->get_parameter_or<double>("prior_map.max_file_mb", prior_map_max_file_mb, 300.0);
         if (prior_map_enable)
         {

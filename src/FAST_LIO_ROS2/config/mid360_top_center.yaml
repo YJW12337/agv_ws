@@ -1,0 +1,109 @@
+/**:
+    ros__parameters:
+        # ============================================================
+        # Livox MID-360S · 车体顶部中间安装版（版本 B）
+        #
+        # 安装方式（2026-12-10 实测）：
+        #   - 位置：车体顶部中间，相对 base_link 偏移 (x=0, y=+0.005 左, z=+0.30)
+        #   - 姿态：雷达坐标系 x 朝前、y 朝左、z 朝上，与 base_link 同向（无旋转）
+        #   - 这个安装外参不在本文件里：IMU/LiDAR 到 base_link 的变换由
+        #     URDF（base_link -> imu_link，launch 见
+        #     fastlio_robot_description/launch/mid360_robot_state_publisher_launch.py）
+        #     和 fastlio_odom_bridge_mid360.yaml 负责。
+        #
+        # 本文件的 extrinsic_T / extrinsic_R 是雷达内部 IMU 与光学中心的
+        # 「LiDAR-in-IMU」外参，取 Livox MID-360 官方值，和安装位置无关。
+        # 旧 RSAIRY 版本（rsairy.yaml / rslidar_rsairy_fastlio*.yaml）保持原样。
+        # ============================================================
+        feature_extract_enable: false
+        point_filter_num: 1
+        max_iteration: 3
+        filter_size_surf: 0.5
+        filter_size_map: 0.5
+        cube_side_length: 1000.0
+        runtime_pos_log_enable: false
+        map_file_path: "./test.pcd"
+
+        common:
+            lid_topic:  "/livox/lidar"
+            imu_topic:  "/livox/imu"
+            time_sync_en: false         # 实测雷达/IMU 时间戳与主机一致（IMU 偏差 <1ms），保持关闭
+            time_offset_lidar_to_imu: 0.0
+
+        preprocess:
+            lidar_type: 1                # 1 = Livox 格式（CustomMsg）；RSAIRY 用的是 lidar_type 5
+            scan_line:  4
+            blind: 0.5
+            timestamp_unit: 3            # ns（CustomPoint.offset_time）
+            scan_rate: 10
+            # 车体自身结构扇区掩膜（2026-12-10 实测）：
+            # 雷达正后方的安装座/线缆接头每帧都在雷达系里以 方位 150°~220°、
+            # 仰角 -5°~+12°、距离 0.11~0.27m 出现。建图会拼成幽灵墙，定位会当近距障碍。
+            # 这里按 方位+仰角+最大距离 精确剔除；blind=0.5 只是粗过滤，两者互为兜底。
+            # 注意：定位链路的原始点云（/cloud_registered_imu_raw 的 Livox 版）
+            # 也要用同一组参数做同样剔除。
+            self_mask_enable: true
+            self_mask_az_min_deg: 145.0
+            self_mask_az_max_deg: 225.0
+            self_mask_el_min_deg: -12.0
+            self_mask_el_max_deg: 18.0
+            self_mask_max_range: 0.35
+
+        mapping:
+            acc_cov: 0.1
+            gyr_cov: 0.1
+            b_acc_cov: 0.0001
+            b_gyr_cov: 0.0001
+            fov_degree:    360.0
+            det_range:     100.0
+            # 外参固定：安装位姿由 TF/桥接统一给出，在线估计会和固定 TF 互相打架。
+            extrinsic_est_en:  false
+            extrinsic_T: [ -0.011, -0.02329, 0.04412 ]   # MID-360 官方 IMU↔LiDAR 内部偏移
+            extrinsic_R: [ 1., 0., 0.,
+                            0., 1., 0.,
+                            0., 0., 1.]
+
+        publish:
+            # 建图时不需要 RViz / 全图可视化：
+            # map_en=false 关掉 /cloud_registered 全图发布。2026-12-11 那次 45 分钟建图里
+            # rviz 吃满 3.5 GB 被内核 OOM 杀，全图发布本身就是内存/带宽的大头；
+            # 关掉它不影响建图质量（地图在 FAST-LIO 内部照常构建，keyframe 走 body cloud）。
+            # 需要 RViz 看全图时临时改回 true。
+            map_en: false
+            path_en: false
+            effect_map_en: false
+            scan_publish_en:  true
+            dense_publish_en: false
+            scan_bodyframe_pub_en: true
+
+        pcd_save:
+            # 与 rsairy.yaml 一致：地图用 keyframes + poses 离线重建（map_rebuilder），
+            # 不靠退出时写 test.pcd。20k 点/帧 × 长时间建图攒在内存里会在退出时爆掉。
+            pcd_save_en: false
+            interval: -1
+
+        # ---- 先验全局地图匹配（全局约束）----
+        # 等 BEVPlace 首帧定位给出 map->odom 后，把 12-12 session 的全局图（z<=3m）
+        # 变换到 odom 系灌进 ikd-tree；之后每帧扫描与固定先验图匹配，FAST-LIO odom
+        # 不再只和自己刚建的局部图匹配，长直道累积漂移会被先验图约束住。
+        prior_map:
+            enable: true
+            pcd_path: "/home/yu/cleaner/mapping_sessions/2026-12-12_09-20-53/red_yellow_removed_map_z3.pcd"
+            map_frame: "map"
+            odom_frame: "odom"
+            # Livox 地图坐标已经是 x 前 / y 左 / z 上（恒等轴）。
+            source_forward_axis: "x"
+            source_forward_sign: 1.0
+            source_left_axis: "y"
+            source_left_sign: 1.0
+            source_up_axis: "z"
+            source_up_sign: 1.0
+            # 0.4m 体素后约 14 万点，先验图全量都在这个半径内。
+            leaf_size: 0.4
+            max_radius_m: 1000.0
+            # 启动 5s 后开始尝试；若 map->odom 还没出来会每 1s 重试直到 BEVPlace 定位成功。
+            anchor_delay_sec: 5.0
+            # 先验图 z 与 odom z 的地面高度差补偿（当前先 0，实车看首帧/odom z 再调）。
+            z_offset_m: 0.0
+            # 117MB PCD，给足余量但仍防大图误加载。
+            max_file_mb: 150.0

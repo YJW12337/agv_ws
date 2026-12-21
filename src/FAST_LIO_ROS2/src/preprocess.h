@@ -188,6 +188,19 @@ class Preprocess
   int lidar_type, point_filter_num, N_SCANS, SCAN_RATE, time_unit;
   double blind;
   bool feature_enabled, given_offset_time;
+  // 车体自身结构扇区掩膜（2026-12-10，Livox MID-360S 顶部中间安装）。
+  // 雷达正后方有一块随车固定的安装座/线缆接头，每帧都在雷达系里以固定方位/仰角/近距
+  // （方位 ~150°~220°、仰角 -5°~+12°、距离 0.11~0.27 m）出现；建图会把它拼成幽灵墙，
+  // 定位会把它当近距障碍。这里按「方位区间 + 仰角区间 + 最大距离」剔除，
+  // 只删这一小块，不用 blind 把整圈近点都砍掉（避免误删真实的近距障碍）。
+  // 默认关闭，RSAIRY 配置不受影响。
+  bool self_mask_enable = false;
+  double self_mask_az_min_deg = 145.0;   // 方位角，度，atan2(y,x) 归一到 [0,360)
+  double self_mask_az_max_deg = 225.0;
+  double self_mask_el_min_deg = -12.0;   // 仰角，度，atan2(z, hypot(x,y))
+  double self_mask_el_max_deg = 18.0;
+  double self_mask_max_range = 0.35;     // 只删这个距离以内的点，远处真实环境保留
+  bool in_self_mask(float x, float y, float z) const;
   // ros::Publisher pub_full, pub_surf, pub_corn;
 
 private:

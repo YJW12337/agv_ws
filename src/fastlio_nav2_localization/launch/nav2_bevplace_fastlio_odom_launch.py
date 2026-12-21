@@ -48,6 +48,7 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 def generate_launch_description():
     share_dir = get_package_share_directory("fastlio_nav2_localization")
     fast_lio_share = get_package_share_directory("fast_lio")
+    robot_share = get_package_share_directory("fastlio_robot_description")
 
     initial_only_launch = os.path.join(
         share_dir, "launch", "nav2_bevplace_initial_only_launch.py"
@@ -59,6 +60,16 @@ def generate_launch_description():
     fastlio_config = LaunchConfiguration("fastlio_config")
     rslidar_config = LaunchConfiguration("rslidar_config")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
+    # 版本选择透传（默认仍是 RSAIRY，旧命令行为不变；Livox 见 readme 1.5 节）
+    robot_launch = LaunchConfiguration("robot_launch")
+    fastlio_launch = LaunchConfiguration("fastlio_launch")
+    odom_bridge_config = LaunchConfiguration("odom_bridge_config")
+    config = LaunchConfiguration("config")
+    local_tracking_config = LaunchConfiguration("local_tracking_config")
+    start_imu_republish = LaunchConfiguration("start_imu_republish")
+    manual_pose_search_enable = LaunchConfiguration("manual_pose_search_enable")
+    source_axes_order = LaunchConfiguration("source_axes_order")
+    source_axes_signs = LaunchConfiguration("source_axes_signs")
     start_nav2 = LaunchConfiguration("start_nav2")
     start_nav2_navigation = LaunchConfiguration("start_nav2_navigation")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
@@ -124,7 +135,44 @@ def generate_launch_description():
             ),
             description="RSAIRY 直连驱动参数文件。",
         ),
+        DeclareLaunchArgument(
+            "robot_launch",
+            default_value=os.path.join(robot_share, "launch", "robot_state_publisher_launch.py"),
+            description="机器人 URDF/TF 启动文件。Livox 用 mid360_robot_state_publisher_launch.py。",
+        ),
+        DeclareLaunchArgument(
+            "fastlio_launch",
+            default_value=os.path.join(fast_lio_share, "launch", "rsairy_mapping.launch.py"),
+            description="FAST-LIO（含驱动）启动文件。Livox 用 mid360_mapping.launch.py。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_config",
+            default_value=os.path.join(share_dir, "config", "fastlio_odom_bridge.yaml"),
+            description="FAST-LIO → base_link 的轴向/外参配置。Livox 用 fastlio_odom_bridge_mid360.yaml。",
+        ),
+        DeclareLaunchArgument(
+            "config",
+            default_value=os.path.join(share_dir, "config", "bevplace_relocalization.yaml"),
+            description="BEVPlace 检索和 small_gicp verifier 参数（Livox 用 *_livox.yaml）。",
+        ),
+        DeclareLaunchArgument(
+            "local_tracking_config",
+            default_value=os.path.join(share_dir, "config", "teaser_feature_relocalization.yaml"),
+            description="poses_optimized 局部跟踪参数（Livox 用 *_livox.yaml；本模式未开 TEASER）。",
+        ),
+        DeclareLaunchArgument(
+            "start_imu_republish",
+            default_value="true",
+            description="是否启动 imu_republish_node。RSAIRY 必须开（FAST-LIO 读 /rslidar_imu_calibrated）；"
+            "Livox 直接读 /livox/imu，必须设 false。",
+        ),
         DeclareLaunchArgument("pointcloud_topic", default_value="/cloud_registered_imu"),
+        # 关键帧小球的坐标约定（只影响 RViz 显示）。
+        # 用单个字符串传三轴，避免 YAML 1.1 把裸 "y" 解析成布尔 true：
+        #   RSAIRY 旧图（默认，空=用节点默认 z/x/y, -1/-1/1）
+        #   Livox 新图：source_axes_order:=x,y,z source_axes_signs:=1,1,1
+        DeclareLaunchArgument("source_axes_order", default_value=""),
+        DeclareLaunchArgument("source_axes_signs", default_value=""),
         DeclareLaunchArgument("start_nav2", default_value="true"),
         DeclareLaunchArgument("start_nav2_navigation", default_value="true"),
         DeclareLaunchArgument(
@@ -142,6 +190,12 @@ def generate_launch_description():
             default_value=datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
             description="本轮导航日志的时间目录名。",
         ),
+        DeclareLaunchArgument(
+            "manual_pose_search_enable",
+            default_value="false",
+            description="测试功能：true 时 RViz /initialpose 触发 8m 内关键帧搜索+GICP 验证，"
+            "而不是 verifier 直接采纳手动位姿。",
+        ),
 
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(initial_only_launch),
@@ -151,6 +205,13 @@ def generate_launch_description():
                 "nav2_params_file": nav2_params_file,
                 "fastlio_config": fastlio_config,
                 "rslidar_config": rslidar_config,
+                "robot_launch": robot_launch,
+                "fastlio_launch": fastlio_launch,
+                "odom_bridge_config": odom_bridge_config,
+                "config": config,
+                "local_tracking_config": local_tracking_config,
+                "source_axes_order": source_axes_order,
+                "source_axes_signs": source_axes_signs,
                 "pointcloud_topic": pointcloud_topic,
                 # odom->base_link 由 FAST-LIO bridge 发布。
                 "odom_bridge_enable_odom_input": "true",
@@ -168,11 +229,12 @@ def generate_launch_description():
                 "local_obstacle_max_height": "0.60",
                 # 不用 TEASER 局部跟踪，也不用轮速/IMU 的 EKF。
                 "start_local_tracking": "false",
+                "manual_pose_search_enable": manual_pose_search_enable,
                 "use_imu_fusion": "false",
                 # 但 imu_republish 必须开：方案1（2026-11-07）之后 FAST-LIO 的
                 # common.imu_topic 指向它发的 /rslidar_imu_calibrated（已减 yaw 陀螺零偏）。
                 # 不开的话 FAST-LIO 一帧 IMU 都收不到 → 没有 /Odometry → 整条定位断掉。
-                "start_imu_republish": "true",
+                "start_imu_republish": start_imu_republish,
                 "start_nav2": start_nav2,
                 "start_nav2_navigation": start_nav2_navigation,
                 "nav2_tf_max_age_sec": nav2_tf_max_age_sec,

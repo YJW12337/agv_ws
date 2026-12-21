@@ -131,7 +131,20 @@ private:
       throw std::runtime_error("poses file has no keyframes");
     }
 
-    auto verified_loops = load_loop_edges(session_dir, loop_edges_file_);
+    // 没有 verified 文件是合法状态：本次 BEVPlace 候选为 0（短测试路线）或全部被几何验证拒掉。
+    // 这种情况下按「零回环」优化，输出 poses_optimized.txt = 原始位姿，下游建图/数据集照常可跑。
+    // 注意：以前这里直接 throw，main 又没捕获，进程会 SIGABRT（exit -6），看起来像崩溃。
+    std::vector<LoopEdge> verified_loops;
+    const auto edges_path = resolve_path(session_dir, loop_edges_file_);
+    if (std::filesystem::exists(edges_path)) {
+      verified_loops = load_loop_edges(session_dir, loop_edges_file_);
+    } else {
+      RCLCPP_WARN(
+        get_logger(),
+        "未找到回环验证结果 %s（本次没有通过验证的回环），按零回环优化，"
+        "poses_optimized.txt 将等于原始位姿。",
+        edges_path.string().c_str());
+    }
     const auto loaded_loop_count = verified_loops.size();
     auto loop_filter_result = filter_loops_for_graph(verified_loops, poses, loop_filter_config_);
     const auto filtered_loop_count = loop_filter_result.filtered_loops.size();
@@ -337,7 +350,16 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  auto node = std::make_shared<PoseGraphOptimizerOfflineNode>();
+  // 异常必须在这里兜住：节点构造里直接跑优化，未捕获的 std::runtime_error 会
+  // std::terminate → SIGABRT（exit -6），日志文件还是空的，现场只看到「process has died」。
+  // 改成打印原因并以 1 退出，错误信息留在 launch 终端里。
+  try {
+    auto node = std::make_shared<PoseGraphOptimizerOfflineNode>();
+  } catch (const std::exception & exc) {
+    RCLCPP_FATAL(rclcpp::get_logger("pose_graph_optimizer_offline_node"), "优化失败: %s", exc.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
   return 0;
 }

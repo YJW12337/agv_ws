@@ -27,6 +27,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--descriptor-distance-threshold", type=float, default=0.10, help="L2 descriptor 距离上限。")
     parser.add_argument("--force-prepare", action="store_true", help="即使已有 manifest 也重建 BEV 图。")
     parser.add_argument("--force-descriptors", action="store_true", help="即使已有 descriptor 也重新提取。")
+    # 地图坐标约定：默认是 RSAIRY 历史地图（z 前 / x 左 / y 上）。
+    # Livox MID-360S 建的地图是 x 前 / y 左 / z 上，必须显式传 x/y/z 且符号全 +1，
+    # 否则 BEV 图会按错误的水平面生成，检索结果整体错位。
+    parser.add_argument("--source-forward-axis", choices=("x", "y", "z"), default="z")
+    parser.add_argument("--source-left-axis", choices=("x", "y", "z"), default="x")
+    parser.add_argument("--source-up-axis", choices=("x", "y", "z"), default="y")
+    parser.add_argument("--source-forward-sign", type=float, default=-1.0)
+    parser.add_argument("--source-left-sign", type=float, default=-1.0)
+    parser.add_argument("--source-up-sign", type=float, default=1.0)
     return parser.parse_args()
 
 
@@ -96,6 +105,12 @@ def main() -> None:
             "--poses-file", "poses_raw.txt",
             "--output-dir", str(output_dir),
             "--accumulate-neighbor-keyframes", str(args.accumulate_neighbor_keyframes),
+            "--source-forward-axis", args.source_forward_axis,
+            "--source-left-axis", args.source_left_axis,
+            "--source-up-axis", args.source_up_axis,
+            "--source-forward-sign", str(args.source_forward_sign),
+            "--source-left-sign", str(args.source_left_sign),
+            "--source-up-sign", str(args.source_up_sign),
         ])
 
     if args.force_descriptors or not descriptor_path.is_file():

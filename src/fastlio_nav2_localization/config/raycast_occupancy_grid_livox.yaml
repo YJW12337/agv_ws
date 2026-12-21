@@ -1,0 +1,80 @@
+# ============================================================
+# Livox MID-360S 版（2026-12-10）：Livox 原生就是 x 前 / y 左 / z 上，
+# 所以 source_* 全部改成恒等映射。旧 RSAIRY 版本（同目录不带 _livox 的文件）保持原样。
+# 用这套参数处理 Livox 建的新地图；旧地图继续用旧配置。
+# ============================================================
+raycast_occupancy_grid_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_optimized.txt
+    build_on_start: true
+
+    map_frame: map
+    map_topic: raycast_occupancy_grid
+    output_map_image: raycast_occupancy_grid.pgm
+    output_map_yaml: raycast_occupancy_grid.yaml
+    output_debug_csv: raycast_occupancy_grid.csv
+
+    # Livox 地图就是 x 前 / y 左 / z 上，恒等映射。
+    source_up_axis: "z"
+    source_forward_axis: "x"
+    source_left_axis: "y"
+    source_up_sign: 1.0
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+
+    # 先做直通滤波：只切除高于雷达当前高度 0.2 m 以上的点，低处点保留给地面估计。
+    pass_through_max_height_relative_to_sensor: 0.20
+    # 粗地面先验：雷达下方 0.50 m 附近作为局部 cell 地面种子的初始参考。
+    # MID-360S 实测离地约 0.50 m（0.30 安装高度 + base_link 离地），RSAIRY 旧图是 0.45。
+    ground_prior_relative_to_sensor: -0.50
+    # 放宽地面 seed 与先验的高度差；仍要求邻域内有 2D 面状支持。
+    ground_seed_tolerance_m: 0.2
+    ground_search_radius_cells: 1
+    ground_seed_support_radius_cells: 1
+    ground_seed_min_support_cells: 5
+    ground_min_height_above_ground: -0.08
+    ground_max_height_above_ground: 0.08
+    obstacle_min_height_above_ground: 0.10
+    obstacle_max_height_above_ground: 0.65
+    # obstacle 端点需要邻域支持，减少单点噪声写入静态 2D 地图。
+    obstacle_neighbor_support_radius_cells: 1
+    min_obstacle_neighbor_points: 3
+    # free 以雷达到最近 obstacle endpoint 前的射线为主，ground cell/ground ray 作为补充。
+    enable_ground_free_rays: true
+    enable_ground_cell_free_update: true
+    min_point_range_m: 0.30
+    max_point_range_m: 80.0
+
+    # 每个水平角度 bin 只保留最近 endpoint，避免同一方向多层点把墙体打厚。
+    angle_bin_deg: 0.50
+
+    map_resolution: 0.05
+    map_padding_m: 5.0
+    min_map_size_x_m: 20.0
+    min_map_size_y_m: 20.0
+
+    # 参考 Cartographer 的概率栅格更新：hit 增加占据，miss 降低占据。
+    # 这里使用更强 hit/miss，让短墙和弱 free 更容易跨过状态机阈值。
+    hit_probability: 0.70
+    miss_probability: 0.40
+    min_probability: 0.12
+    max_probability: 0.97
+
+    # 最终分类使用 log-odds 阈值；写 Nav2 YAML 时会自动换算成概率阈值。
+    occupied_threshold_log_odds: 1.0
+    free_threshold_log_odds: -1.0
+    nav2_unknown_gray: 127
+    # 状态机：UNKNOWN/FREE --hit--> TEMP_OBSTACLE --多帧hit--> STATIC_OCCUPIED。
+    min_hit_count_for_occupied: 2
+    temp_to_static_min_hits: 2
+    temp_to_free_min_misses: 1
+    unknown_to_free_min_misses: 3
+    static_to_unknown_min_misses: 3
+    static_to_free_min_misses: 7
+    output_temp_obstacles_as_occupied: false
+
+    # 调试大 session 时可限制范围；-1 表示不限制。
+    start_keyframe_id: -1
+    end_keyframe_id: -1
+    keyframe_stride: 1

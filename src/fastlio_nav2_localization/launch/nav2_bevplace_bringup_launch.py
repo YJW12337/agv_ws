@@ -17,14 +17,22 @@ def generate_launch_description():
     share_dir = get_package_share_directory("fastlio_nav2_localization")
     package_prefix = get_package_prefix("fastlio_nav2_localization")
     workspace_root = os.path.dirname(os.path.dirname(package_prefix))
+    robot_share = get_package_share_directory("fastlio_robot_description")
+    fast_lio_share = get_package_share_directory("fast_lio")
 
     base_bringup = os.path.join(share_dir, "launch", "nav2_teaser_bringup_launch.py")
     config = LaunchConfiguration("config")
     local_tracking_config = LaunchConfiguration("local_tracking_config")
+    source_axes_order = LaunchConfiguration("source_axes_order")
+    source_axes_signs = LaunchConfiguration("source_axes_signs")
     session_dir = LaunchConfiguration("session_dir")
     map_yaml = LaunchConfiguration("map")
     nav2_params_file = LaunchConfiguration("nav2_params_file")
     lattice_filepath = LaunchConfiguration("lattice_filepath")
+    # 透传给 nav2_teaser_bringup 的版本选择参数（默认仍是 RSAIRY，旧命令行为不变）。
+    robot_launch = LaunchConfiguration("robot_launch")
+    fastlio_launch = LaunchConfiguration("fastlio_launch")
+    odom_bridge_config = LaunchConfiguration("odom_bridge_config")
     pointcloud_topic = LaunchConfiguration("pointcloud_topic")
     teaser_cloud_qos_reliable = LaunchConfiguration("teaser_cloud_qos_reliable")
     bevplace_python = LaunchConfiguration("bevplace_python")
@@ -37,6 +45,7 @@ def generate_launch_description():
     nav2_tf_stable_samples = LaunchConfiguration("nav2_tf_stable_samples")
     nav2_tf_max_age_sec = LaunchConfiguration("nav2_tf_max_age_sec")
     start_local_tracking = LaunchConfiguration("start_local_tracking")
+    manual_pose_search_enable = LaunchConfiguration("manual_pose_search_enable")
     use_imu_fusion = LaunchConfiguration("use_imu_fusion")
     ekf_config = LaunchConfiguration("ekf_config")
     imu_republish_config = LaunchConfiguration("imu_republish_config")
@@ -135,6 +144,27 @@ def generate_launch_description():
             default_value=os.path.join(workspace_root, "CNN_weight", "model_best.pth.tar"),
             description="BEVPlace++ 模型权重。",
         ),
+        DeclareLaunchArgument(
+            "robot_launch",
+            default_value=os.path.join(robot_share, "launch", "robot_state_publisher_launch.py"),
+            description="机器人 URDF/TF 启动文件。Livox 用 mid360_robot_state_publisher_launch.py。",
+        ),
+        DeclareLaunchArgument(
+            "fastlio_launch",
+            default_value=os.path.join(fast_lio_share, "launch", "rsairy_mapping.launch.py"),
+            description="FAST-LIO（含驱动）启动文件。Livox 用 mid360_mapping.launch.py。",
+        ),
+        DeclareLaunchArgument(
+            "odom_bridge_config",
+            default_value=os.path.join(share_dir, "config", "fastlio_odom_bridge.yaml"),
+            description="FAST-LIO → base_link 的轴向/外参配置。Livox 用 fastlio_odom_bridge_mid360.yaml。",
+        ),
+        # 关键帧小球的坐标约定（只影响 RViz 显示）。
+        # 用单个字符串传三轴，避免 YAML 1.1 把裸 "y" 解析成布尔 true：
+        #   RSAIRY 旧图（默认，空=用节点默认 z/x/y, -1/-1/1）
+        #   Livox 新图：source_axes_order:=x,y,z source_axes_signs:=1,1,1
+        DeclareLaunchArgument("source_axes_order", default_value=""),
+        DeclareLaunchArgument("source_axes_signs", default_value=""),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument("start_nav2", default_value="true"),
         DeclareLaunchArgument(
@@ -209,6 +239,12 @@ def generate_launch_description():
             default_value=datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
             description="当前地图下本轮导航日志的时间目录名。",
         ),
+        DeclareLaunchArgument(
+            "manual_pose_search_enable",
+            default_value="false",
+            description="测试功能：true 时 RViz /initialpose 不再被 verifier 直接采纳，"
+            "而由 BEVPlace 节点以手动位姿为圆心做局部关键帧检索 + small_gicp 验证。",
+        ),
 
         # 复用已经验证过的 direct RSAIRY -> FAST-LIO、odom bridge、Nav2 启动骨架，关闭 TEASER 防止抢占 map->odom。
         IncludeLaunchDescription(
@@ -220,6 +256,9 @@ def generate_launch_description():
                 "lattice_filepath": lattice_filepath,
                 "pointcloud_topic": pointcloud_topic,
                 "local_obstacle_input_topic": pointcloud_topic,
+                "robot_launch": robot_launch,
+                "fastlio_launch": fastlio_launch,
+                "odom_bridge_config": odom_bridge_config,
                 "start_fastlio": start_fastlio,
                 "start_teaser": "false",
                 "start_nav2": start_nav2,
@@ -273,8 +312,6 @@ def generate_launch_description():
                         config,
                         {
                             "session_dir": session_dir,
-                            "bev_database_dir": "bevplace_prepared_accum2/A_all",
-                            "bev_variant": "A_all",
                             "checkpoint": ParameterValue(checkpoint, value_type=str),
                             "pointcloud_topic": pointcloud_topic,
                             "publish_map_to_odom": False,
@@ -284,6 +321,9 @@ def generate_launch_description():
                             #   方案一 (无 TEASER)：accept 后不设 localization_finished，持续按运动触发重新全局定位来纠偏。
                             #   方案二 (TEASER)：等待 TEASER 局部跟踪接管后再休眠。
                             "require_local_tracking_accept": True,
+                            "enable_manual_pose_search": ParameterValue(
+                                PythonExpression(["'", manual_pose_search_enable, "' == 'true'"]),
+                                value_type=bool),
                             "local_tracking_status_topic": "/fastlio_nav2/bevplace/local_tracking/status",
                         },
                     ],
@@ -306,8 +346,12 @@ def generate_launch_description():
                     "publish_map_to_odom": True,
                     # 方案一 (无 TEASER)：verifier 直接发布 map->odom，也由它处理 RViz 手动初值
                     #   （/initialpose）。方案二 (TEASER)：手动初值由 TEASER 节点处理，这里关闭避免双重接管。
+                    # manual_pose_search_enable=true 时关闭直接采纳，改由 BEVPlace 节点做局部检索+验证。
                     "enable_manual_initial_pose": ParameterValue(
-                        PythonExpression(["'", start_local_tracking, "' == 'false'"]),
+                        PythonExpression([
+                            "'", start_local_tracking, "' == 'false' and '",
+                            manual_pose_search_enable, "' != 'true'",
+                        ]),
                         value_type=bool),
                     "publish_localization_seed": ParameterValue(
                         PythonExpression(["'", start_local_tracking, "' == 'true'"]),
@@ -363,9 +407,10 @@ def generate_launch_description():
             parameters=[{
                 "session_dir": session_dir,
                 "map_frame": "map",
-                # 轴换算（-Z 前/-X 左/Y 上 → X 前/Y 左/Z 上）直接用节点默认值，见 keyframe_marker_node.cpp，
-                # 与 teaser_feature_relocalization.yaml 的 source_*_axis 一致。不在此传参：YAML 会把裸
-                # "y" 解析成布尔 true，导致 source_up_axis 类型冲突、节点启动即崩。
+                "source_axes_order": ParameterValue(source_axes_order, value_type=str),
+                "source_axes_signs": ParameterValue(source_axes_signs, value_type=str),
+                # 轴换算在上面的 launch 参数里传，用 ParameterValue(value_type=str) 避免
+                # 裸字符串 "y" 被 YAML 解析成布尔 true 导致类型冲突。
             }],
         ),
         Node(

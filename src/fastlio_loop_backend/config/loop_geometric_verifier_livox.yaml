@@ -1,0 +1,118 @@
+# ============================================================
+# Livox MID-360S 版（2026-12-10）：Livox 原生就是 x 前 / y 左 / z 上，
+# 所以 source_* 全部改成恒等映射。旧 RSAIRY 版本（同目录不带 _livox 的文件）保持原样。
+# 用这套参数处理 Livox 建的新地图；旧地图继续用旧配置。
+# ============================================================
+loop_geometric_verifier_node:
+  ros__parameters:
+    session_dir: mapping_sessions
+    poses_file: poses_raw.txt
+    loop_candidates_file: loop_edges.txt
+    verified_output_file: loop_edges_verified.txt
+    rejected_output_file: loop_edges_rejected.txt
+    debug_output_file: loop_edges_debug.txt
+
+    # Livox 地图已经是 X 前、Y 左、Z 上，恒等映射。
+    source_forward_axis: "x"
+    source_left_axis: "y"
+    source_up_axis: "z"
+    source_forward_sign: 1.0
+    source_left_sign: 1.0
+    source_up_sign: 1.0
+    # 旧版参数保留给历史命令兼容，新代码优先使用上面的显式三轴参数。
+    input_vertical_axis: "z"
+    input_lateral_axis_sign: 1.0
+
+    # 室内回环使用中心帧前后各 3 帧，避免过大的走廊子图产生虚假重叠。
+    submap_half_window: 3
+    voxel_leaf_size: 0.30
+    min_source_points: 1000
+    min_target_points: 1000
+
+    max_sc_distance: 0.25
+    enable_registration_range_filter: true
+    registration_min_range_m: 1.0
+    registration_max_range_m: 35.0
+    enable_registration_z_filter: true
+    # 内部 z-up 后，雷达离地约 0.46m，地面约在 z=-0.46m；保留地面、障碍物和部分天花板。
+    registration_min_z_m: -1.2
+    registration_max_z_m: 3.0
+    # 可选 none/radius/statistical；先保守关闭，确认 rejected/debug 指标后再启用。
+    outlier_filter_type: none
+    radius_outlier_radius_m: 0.80
+    radius_outlier_min_neighbors: 3
+    statistical_outlier_mean_k: 20
+    statistical_outlier_stddev_mul: 2.0
+
+    gicp_max_iterations: 48
+    # 1 m 对应距离兼顾 BTC 粗位姿误差和室内重复平面的误匹配抑制。
+    gicp_max_correspondence_distance: 1.0
+    gicp_transformation_epsilon: 0.0001
+    gicp_euclidean_fitness_epsilon: 0.0001
+    fitness_score_max_range: 1.0
+    # 后端可选 fast_gicp、fast_vgicp、small_gicp、small_vgicp。
+    # 线下默认使用 small_gicp 加速批处理；fast_gicp 可作为质量对照。
+    registration_backend: small_gicp
+    # 0 表示自动使用 CPU 线程数；本地子图通常 12-20 线程速度和稳定性较均衡。
+    fast_gicp_num_threads: 0
+    fast_gicp_correspondence_randomness: 15
+    fast_gicp_regularization_method: NORMALIZED_MIN_EIG
+    fast_vgicp_resolution: 0.50
+    fast_vgicp_neighbor_search_method: DIRECT7
+    small_gicp_num_threads: 0
+    small_gicp_correspondence_randomness: 15
+    small_gicp_rotation_epsilon: 0.0001
+    small_vgicp_resolution: 0.50
+
+    # 室内均衡质量门槛：需要较低残差和超过一半的双向结构重叠。
+    max_fitness_score: 0.25
+    overlap_distance_m: 0.30
+    min_overlap_ratio: 0.55
+    max_translation_m: 4.0
+    max_z_diff_m: 0.3
+    max_roll_pitch_deg: 3.0
+    max_yaw_correction_deg: 20.0
+
+    # BTC 只允许从完整粗位姿及其 ±5° yaw 扰动启动，不使用 identity/raw_relative 兜底。
+    btc_yaw_perturbation_deg: 5.0
+    btc_yaw_perturbation_steps: 1
+    # 最终 GICP 相对 BTC 粗位姿的最大允许修正。
+    btc_max_initial_correction_translation_m: 2.0
+    btc_max_initial_correction_rotation_deg: 20.0
+
+    # BTC/BTC+SC 融合候选在进入连续帧确认前，必须与 raw 轨迹满足绝对安全门。
+    # 该门用于尽早拒绝可在重复走廊稳定配准、但地点相差很远或方向相反的候选。
+    btc_enable_raw_residual_gate: true
+    btc_max_raw_residual_translation_m: 2.0
+    btc_max_raw_residual_rotation_deg: 10.0
+
+    # 连续 3 个当前帧需要指向同一历史区域，并给出一致的全局位姿修正。
+    btc_confirmation_count: 3
+    btc_confirmation_max_current_id_gap: 2
+    btc_confirmation_candidate_radius_m: 5.0
+    btc_confirmation_max_correction_translation_m: 1.0
+    btc_confirmation_max_correction_rotation_deg: 8.0
+
+    # SC 初值：raw odom 仅提供 candidate_T_current 的平移，旋转使用 -SC yaw。
+    # 60 个 sector 的角分辨率为 6°，因此只补充 ±3° 的半格量化扰动。
+    sc_yaw_perturbation_deg: 3.0
+    sc_yaw_perturbation_steps: 1
+    # GICP 不得偏离上述 SC 初值过远，防止长走廊沿轴向滑移到另一段相似结构。
+    sc_max_initial_correction_translation_m: 2.0
+    sc_max_initial_correction_rotation_deg: 15.0
+
+    # 连续 3 帧需要命中同一历史区域，且估计出的 world 修正保持一致。
+    # SC 支持 top-K，因此代码会并行维护多个候选轨迹，互不覆盖。
+    sc_confirmation_count: 3
+    # SC 不一定每个关键帧都有候选，允许相邻命中之间最多跨 3 个关键帧。
+    sc_confirmation_max_current_id_gap: 3
+    sc_confirmation_candidate_radius_m: 3.0
+    sc_confirmation_max_correction_translation_m: 1.0
+    sc_confirmation_max_correction_rotation_deg: 8.0
+
+    # 两帧均达到高置信质量时允许提前确认，保留 383/386 -> 316 这类稀疏但很强的回环。
+    sc_high_confidence_confirmation_count: 2
+    sc_high_confidence_max_fitness: 0.08
+    sc_high_confidence_min_overlap: 0.75
+    sc_high_confidence_max_raw_residual_translation_m: 0.35
+    sc_high_confidence_max_raw_residual_rotation_deg: 4.0

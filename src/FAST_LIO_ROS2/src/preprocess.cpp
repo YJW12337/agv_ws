@@ -100,6 +100,21 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, Po
   *pcl_out = pl_surf;
 }
 
+bool Preprocess::in_self_mask(float x, float y, float z) const
+{
+  if (!self_mask_enable) return false;
+  const double r = std::sqrt(static_cast<double>(x) * x + static_cast<double>(y) * y +
+                             static_cast<double>(z) * z);
+  if (r > self_mask_max_range) return false;
+  double az = std::atan2(static_cast<double>(y), static_cast<double>(x)) * 180.0 / M_PI;
+  if (az < 0.0) az += 360.0;
+  const double el = std::atan2(static_cast<double>(z),
+                               std::hypot(static_cast<double>(x), static_cast<double>(y))) *
+                    180.0 / M_PI;
+  return az >= self_mask_az_min_deg && az <= self_mask_az_max_deg &&
+         el >= self_mask_el_min_deg && el <= self_mask_el_max_deg;
+}
+
 void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg)
 {
   pl_surf.clear();
@@ -133,6 +148,9 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
         pl_full[i].intensity = msg->points[i].reflectivity;
         pl_full[i].curvature =
             msg->points[i].offset_time / float(1000000);  // use curvature as time of each laser points
+
+        // 车体自身结构（随车固定、雷达系里方位/仰角/距固定）不进降采样，避免进特征/地图。
+        if (in_self_mask(pl_full[i].x, pl_full[i].y, pl_full[i].z)) continue;
 
         bool is_new = false;
         if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7) || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7) ||
@@ -191,7 +209,8 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
           if(((abs(pl_full[i].x - pl_full[i-1].x) > 1e-7)
               || (abs(pl_full[i].y - pl_full[i-1].y) > 1e-7)
               || (abs(pl_full[i].z - pl_full[i-1].z) > 1e-7))
-              && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
+              && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind))
+              && !in_self_mask(pl_full[i].x, pl_full[i].y, pl_full[i].z))
           {
             pl_surf.push_back(pl_full[i]);
           }
@@ -720,7 +739,8 @@ void Preprocess::mid360_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
     yaw_last[layer] = yaw_angle;
     time_last[layer] = added_pt.curvature;
 
-    if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind))
+    if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind) &&
+        !in_self_mask(added_pt.x, added_pt.y, added_pt.z))
     {
       pl_surf.push_back(std::move(added_pt));
     }

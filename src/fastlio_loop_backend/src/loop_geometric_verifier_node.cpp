@@ -874,6 +874,17 @@ private:
     }
     if (candidates.empty()) {
       RCLCPP_WARN(get_logger(), "No loop candidates found in %s", loop_candidates_file_.c_str());
+      // 仍然写三个空表头文件：下游 pose_graph_optimizer 依赖 verified 文件存在。
+      // 以前这里直接 return，文件不存在，optimizer 打开失败抛异常 → SIGABRT（exit -6）。
+      const auto v_path = resolve_path(session_dir, verified_output_file_);
+      const auto r_path = resolve_path(session_dir, rejected_output_file_);
+      const auto d_path = resolve_path(session_dir, debug_output_file_);
+      std::ofstream v_out(v_path, std::ios::trunc);
+      std::ofstream r_out(r_path, std::ios::trunc);
+      std::ofstream d_out(d_path, std::ios::trunc);
+      if (v_out) { write_verified_header(v_out); }
+      if (r_out) { write_rejected_header(r_out); }
+      if (d_out) { write_debug_header(d_out); }
       return;
     }
 

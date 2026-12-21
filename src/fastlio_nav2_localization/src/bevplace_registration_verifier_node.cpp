@@ -735,6 +735,12 @@ private:
     declare_parameter<double>("result_consensus_radius_m", 0.25);
     declare_parameter<double>("result_consensus_yaw_deg", 1.5);
     declare_parameter<int>("result_consensus_min_samples", 2);
+    // 高置信首票直接定稿：若本轮是新停留的第 1 个通过全部现有门控的样本，且本身
+    // fitness/overlap 足够好，则不等第二票/一致性窗口，直接置 agg_finalized 并发布。
+    // 弱匹配仍走原来的多票定稿。默认 false 保持旧行为，Livox 配置里已开启。
+    declare_parameter<bool>("enable_high_confidence_first_vote_finalize", false);
+    declare_parameter<double>("high_confidence_first_vote_max_fitness", 0.9);
+    declare_parameter<double>("high_confidence_first_vote_min_overlap", 0.55);
     // 丢失恢复开关，默认关闭：跳变门始终生效（始终以实时 RViz 位置为参照，超限拒/不超采纳）。
     declare_parameter<bool>("enable_stale_recovery", false);
     declare_parameter<double>("stale_recovery_timeout_sec", 60.0);
@@ -899,6 +905,12 @@ private:
     result_consensus_radius_m_ = get_parameter("result_consensus_radius_m").as_double();
     result_consensus_yaw_deg_ = get_parameter("result_consensus_yaw_deg").as_double();
     result_consensus_min_samples_ = get_parameter("result_consensus_min_samples").as_int();
+    enable_high_confidence_first_vote_finalize_ =
+      get_parameter("enable_high_confidence_first_vote_finalize").as_bool();
+    high_confidence_first_vote_max_fitness_ =
+      get_parameter("high_confidence_first_vote_max_fitness").as_double();
+    high_confidence_first_vote_min_overlap_ =
+      get_parameter("high_confidence_first_vote_min_overlap").as_double();
     enable_stale_recovery_ = get_parameter("enable_stale_recovery").as_bool();
     stale_recovery_timeout_sec_ = get_parameter("stale_recovery_timeout_sec").as_double();
     publish_planar_map_to_odom_ = get_parameter("publish_planar_map_to_odom").as_bool();
@@ -964,6 +976,13 @@ private:
     }
     if (result_consensus_radius_m_ < 0.0 || result_consensus_yaw_deg_ < 0.0) {
       throw std::runtime_error("result_consensus_radius_m/yaw_deg must be non-negative");
+    }
+    if (high_confidence_first_vote_max_fitness_ < 0.0 ||
+      high_confidence_first_vote_min_overlap_ < 0.0 ||
+      high_confidence_first_vote_min_overlap_ > 1.0)
+    {
+      throw std::runtime_error(
+              "high_confidence_first_vote_max_fitness must be >= 0 and min_overlap in [0, 1]");
     }
     if (candidate_sync_timeout_sec_ <= 0.0) {
       throw std::runtime_error("candidate_sync_timeout_sec must be positive");
@@ -1621,6 +1640,7 @@ private:
     // 同样过了 fitness/overlap/跳变门，应该进窗口；否则一次停靠的重试预算（4 次）扣掉
     // 两次 pending 后攒不满 3 个样本，冻结永远不触发。
     std::string aggregate_note;
+    bool high_confidence_first_vote_applied = false;
     // yaw_only 的单样本平移是「绕车反解」出来的，不同样本的平移分量天然不可比
     // （同样的 p_map 配不同 θ 会给出相差 L·Δθ 的平移），取中位没有意义，直接跳过；
     // 反正行进中 odom 一动窗口就会被重置，本来也攒不满。
@@ -1650,12 +1670,25 @@ private:
           aggregate_cluster_.clear();
           aggregate_finalized_ = aggregate_frozen_;
         }
+        // 高置信首票直接定稿：仅第 1 个样本，且 fitness/overlap 均达到阈值时生效；
+        // 门控（跳变/重叠/fitness/一致性）在此前都已通过，这里只跳过“凑第二票”。
+        if (!aggregate_finalized_ &&
+          enable_high_confidence_first_vote_finalize_ &&
+          aggregate_window_.size() == 1 &&
+          std::isfinite(best.fitness) &&
+          best.fitness <= high_confidence_first_vote_max_fitness_ &&
+          best.overlap >= high_confidence_first_vote_min_overlap_)
+        {
+          aggregate_finalized_ = true;
+          high_confidence_first_vote_applied = true;
+        }
       }
       aggregate_note = " agg=" + std::to_string(aggregate_window_.size()) + "/" +
         std::to_string(result_median_window_) +
         ((aggregate_frozen_ || aggregate_finalized_) ? " agg_frozen" : " agg_filling") +
         " agg_inliers=" + std::to_string(aggregate_cluster_.size()) +
-        (aggregate_finalized_ ? " agg_finalized" : " agg_pending");
+        (aggregate_finalized_ ? " agg_finalized" : " agg_pending") +
+        (high_confidence_first_vote_applied ? " agg_high_confidence_single" : "");
     }
 
     // 一致性过滤：连续 consistency_min_samples_ 次通过门控、且 map_t_odom 平移散布
@@ -1679,6 +1712,17 @@ private:
           "m limit=" + format_double(consistency_reset_odom_dist_m_) +
           "m：窗口里是运动前的旧解，已清空；本次结果作为新窗口第 1 票，先锚定发布");
       }
+    }
+    // 高置信首票已经跳过中位/一致性多票等待；这里也把它作为新一致性窗口的第 1 票
+    // 直接允许发布（否则若距上次采纳 odom 位移未超过 0.5m，会被 consistency_pending
+    // 卡住、所谓“首票直接定稿”实际不生效）。后续样本仍从它开始重新累积。
+    if (high_confidence_first_vote_applied) {
+      reset_consistency_by_odom = true;
+      consistency_history_.clear();
+      publish_status(
+        "bevplace_verifier high_confidence_first_vote_finalized fitness=" +
+        format_double(best.fitness) + " overlap=" + format_double(best.overlap) +
+        "：高置信首票直接定稿，跳过第二票/一致性等待" + seq_tag);
     }
 
     // yaw_only 窗口同样不可比（平移是绕车反解的），直接跳过；不 skip 会让它卡在
@@ -2817,6 +2861,9 @@ private:
   double result_consensus_radius_m_{0.25};
   double result_consensus_yaw_deg_{1.5};
   int result_consensus_min_samples_{2};
+  bool enable_high_confidence_first_vote_finalize_{false};
+  double high_confidence_first_vote_max_fitness_{0.9};
+  double high_confidence_first_vote_min_overlap_{0.55};
   std::vector<Eigen::Vector3f> aggregate_window_;
   std::vector<size_t> aggregate_cluster_;
   bool aggregate_frozen_{false};

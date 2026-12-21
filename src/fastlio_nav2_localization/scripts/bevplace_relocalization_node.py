@@ -9,19 +9,21 @@ C++ verifier，用对应关键帧点云和多 yaw small_gicp 完成最终位姿�
 from __future__ import annotations
 
 import csv
+import json
 import math
 import re
 import sys
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 import rclpy
-from geometry_msgs.msg import Pose, PoseArray, TransformStamped
+from geometry_msgs.msg import Pose, PoseArray, PoseWithCovarianceStamped, TransformStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
@@ -34,6 +36,74 @@ from std_msgs.msg import Header, Int64MultiArray, String
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
 from RANSAC import rigidRansac
+
+
+# 每次 BEVPlace 匹配尝试写一行的结构化日志列（见 _write_match_row / _finalize_match_row）。
+MATCH_LOG_COLUMNS = [
+    "run_id",
+    "timestamp",
+    "event",
+    "attempt_seq",
+    "attempt_number",
+    "mode",
+    "attempt_label",
+    "frames",
+    "frame_age_sec",
+    "submap_span_sec",
+    "submap_span_xy_m",
+    "query_points",
+    "query_bev_nonzero",
+    "search_mode",
+    "nearby_count",
+    "retrieval_count",
+    "radius_m",
+    "center_x",
+    "center_y",
+    "fallback_used",
+    "fallback_count",
+    "ransac_pass_count",
+    "node_elapsed_sec",
+    "candidate_details",
+    "best_candidate_id",
+    "best_desc",
+    "best_inliers",
+    "best_ratio",
+    "best_initial",
+    "best_map_odom_x",
+    "best_map_odom_y",
+    "best_map_odom_yaw_deg",
+    "anchor_before_x",
+    "anchor_before_y",
+    "anchor_before_yaw_deg",
+    "verifier_result",
+    "verdict_latency_sec",
+    "verifier_rank",
+    "verifier_candidate_id",
+    "fitness",
+    "overlap",
+    "overlap_st",
+    "overlap_ts",
+    "yaw_corr",
+    "z_fix",
+    "runner_id",
+    "runner_sep",
+    "agg",
+    "published",
+    "verifier_map_odom_x",
+    "verifier_map_odom_y",
+    "verifier_map_odom_yaw_deg",
+    "published_map_odom_x",
+    "published_map_odom_y",
+    "published_map_odom_yaw_deg",
+    "correction_dx_m",
+    "correction_dy_m",
+    "correction_dyaw_deg",
+    "yaw_only",
+    "yaw_raw_delta_deg",
+    "yaw_applied_delta_deg",
+    "xy_withheld_m",
+    "verdict_detail",
+]
 
 
 @dataclass
@@ -367,6 +437,17 @@ class BevplaceRelocalizationNode(Node):
                 ("ground_z_min_m", -0.45),
                 ("ground_z_max_m", 0.10),
                 ("top_k_candidates", 10),
+                # 候选空间去重：新候选与已选候选的 map 平面位置相距小于该值就跳过，
+                # 避免 top-K 全是同一地点相邻的重复关键帧（库关键帧间距约 0.2m）。
+                # <=0 关闭（保持旧行为）。
+                ("candidate_min_separation_m", 0.0),
+                # verifier 每次实际做 GICP 的候选名额（需与 verifier 的
+                # max_candidates_to_verify 保持一致）；从中按
+                # nearest_keyframe_quota_ratio 留一半名额给空间上离搜索圆心最近的
+                # 关键帧（按 candidate_min_separation_m 做位置去重），避免描述子排序
+                # 把真正近邻挤掉。
+                ("verifier_candidate_slots", 8),
+                ("nearest_keyframe_quota_ratio", 0.5),
                 ("max_descriptor_distance", 1.0),
                 ("enable_odom_local_search", True),
                 ("local_search_radius_m", 15.0),
@@ -492,6 +573,27 @@ class BevplaceRelocalizationNode(Node):
                 # 之后按 running_correction_distance_m 的周期继续。
                 # 关掉（false）= 老行为：重启后一定先做全局检索。
                 ("resume_from_existing_map_odom", True),
+                # ---- RViz 手动给定位置 → 局部关键帧搜索（测试功能）----
+                # RViz 的 2D Pose Estimate 发布 /initialpose（map->base_link）。开启后本节点
+                # 不直接采纳该位姿，而是以它为圆心、在 manual_pose_search_radius_m 内的关键帧
+                # 里做一次类停靠纠偏的 BEVPlace 检索 + verifier small_gicp 验证，通过后才由
+                # verifier 按平滑曲线更新 map->odom。必须在 launch 里同时设
+                # manual_pose_search_enable:=true，让 verifier 关闭「直接采纳 /initialpose」。
+                ("enable_manual_pose_search", False),
+                ("manual_pose_search_topic", "/initialpose"),
+                ("manual_pose_search_radius_m", 8.0),
+                ("manual_pose_search_refine_radius_m", 4.0),
+                ("manual_pose_search_timeout_sec", 65.0),
+                ("manual_pose_search_max_attempts", 5),
+                ("manual_pose_search_retry_period_sec", 3.0),
+                # 手动位姿是 base 系（RViz 给的是 map->base_link），换算到关键帧比较用的
+                # map->lidar 圆心时用 odom->base_frame 与 odom->lidar 的 TF。
+                ("base_frame", "base_link"),
+                # ---- 每次匹配尝试写一行 CSV（默认开启）----
+                # 文件在 <session_dir>/bevplace_match_logs/bevplace_match_<启动时间>.csv，
+                # 或由 match_log_dir 指定（相对路径相对 session_dir）。
+                ("enable_match_log", True),
+                ("match_log_dir", ""),
             ],
         )
         self.session_dir = Path(self.get_parameter("session_dir").value)
@@ -539,6 +641,19 @@ class BevplaceRelocalizationNode(Node):
         self.ground_z_min_m = float(self.get_parameter("ground_z_min_m").value)
         self.ground_z_max_m = float(self.get_parameter("ground_z_max_m").value)
         self.top_k_candidates = int(self.get_parameter("top_k_candidates").value)
+        self.candidate_min_separation_m = float(
+            self.get_parameter("candidate_min_separation_m").value
+        )
+        if self.candidate_min_separation_m < 0.0:
+            raise ValueError("candidate_min_separation_m 不能小于 0")
+        self.verifier_candidate_slots = max(
+            1, int(self.get_parameter("verifier_candidate_slots").value)
+        )
+        self.nearest_keyframe_quota_ratio = float(
+            self.get_parameter("nearest_keyframe_quota_ratio").value
+        )
+        if not 0.0 <= self.nearest_keyframe_quota_ratio <= 1.0:
+            raise ValueError("nearest_keyframe_quota_ratio 必须在 [0, 1] 内")
         # local_feat 有界缓存（见 ensure_entry_local_feat）。hit/miss 计数用于验证加速是否真生效。
         self.local_feat_cache_size = max(0, int(self.get_parameter("local_feat_cache_size").value))
         self.local_feat_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
@@ -685,6 +800,77 @@ class BevplaceRelocalizationNode(Node):
         if self.running_correction_timeout_sec <= 0.0:
             raise ValueError("running_correction_timeout_sec 必须大于 0")
 
+        # ---- RViz 手动给定位置 → 局部关键帧搜索（测试功能）----
+        self.enable_manual_pose_search = bool(
+            self.get_parameter("enable_manual_pose_search").value
+        )
+        self.manual_pose_search_topic = str(
+            self.get_parameter("manual_pose_search_topic").value
+        )
+        self.manual_pose_search_radius_m = float(
+            self.get_parameter("manual_pose_search_radius_m").value
+        )
+        self.manual_pose_search_refine_radius_m = float(
+            self.get_parameter("manual_pose_search_refine_radius_m").value
+        )
+        self.manual_pose_search_timeout_sec = float(
+            self.get_parameter("manual_pose_search_timeout_sec").value
+        )
+        self.manual_pose_search_max_attempts = int(
+            self.get_parameter("manual_pose_search_max_attempts").value
+        )
+        self.manual_pose_search_retry_period_sec = float(
+            self.get_parameter("manual_pose_search_retry_period_sec").value
+        )
+        self.base_frame = str(self.get_parameter("base_frame").value)
+        if self.manual_pose_search_radius_m <= 0.0:
+            raise ValueError("manual_pose_search_radius_m 必须大于 0")
+        if self.manual_pose_search_timeout_sec <= 0.0:
+            raise ValueError("manual_pose_search_timeout_sec 必须大于 0")
+
+        # ---- 每条匹配尝试的 CSV 日志 ----
+        self.enable_match_log = bool(self.get_parameter("enable_match_log").value)
+        self.match_log_dir = str(self.get_parameter("match_log_dir").value).strip()
+        self.match_log_lock = threading.RLock()
+        self._pending_match_rows: Dict[int, Dict[str, object]] = {}
+        # 已经落盘的尝试行（保留最近若干条）：verifier 回执可能晚于节点
+        # verifier_timeout / correction_end 的超时收工到达，此时补写一行 event=late_verdict，
+        # 否则「实际已发布 map->odom 的迟到 accept」在 CSV 里会只看到 timeout。
+        self._resolved_match_rows: Dict[int, Dict[str, object]] = {}
+        self.match_log_run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.match_log_path: Optional[Path] = None
+        self.match_log_file = None
+        self.match_log_writer = None
+        if self.enable_match_log:
+            log_dir = (
+                self.resolve_path(self.match_log_dir)
+                if self.match_log_dir
+                else self.session_dir / "bevplace_match_logs"
+            )
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                self.match_log_path = log_dir / (
+                    f"bevplace_match_{self.match_log_run_id}.csv"
+                )
+                self.match_log_file = self.match_log_path.open(
+                    "w", newline="", encoding="utf-8"
+                )
+                self.match_log_writer = csv.DictWriter(
+                    self.match_log_file, fieldnames=MATCH_LOG_COLUMNS
+                )
+                self.match_log_writer.writeheader()
+                self.match_log_file.flush()
+                self.get_logger().info(f"BEVPlace match log: {self.match_log_path}")
+            except Exception as exc:
+                self.enable_match_log = False
+                self.match_log_path = None
+                self.match_log_file = None
+                self.match_log_writer = None
+                self.get_logger().warn(
+                    f"BEVPlace match log open failed ({type(exc).__name__}: {exc})，"
+                    "继续运行但不写匹配 CSV"
+                )
+
         self.frames: Deque[FrameRecord] = deque()
         # 点云回调与「尝试」回调现在跑在不同线程上（见下方 cloud_cb_group）：一次尝试要
         # 跑 torch + 等 verifier，耗时十几秒，期间必须让点云继续进队，否则子图内容在
@@ -751,6 +937,9 @@ class BevplaceRelocalizationNode(Node):
         # 本次纠偏是否已经有过被 verifier 采纳的样本。有的话后续检索半径收到
         # docking_correction_refine_radius_m：后期样本只做「确认」，不再重新赌一个地点。
         self.correction_has_accept = False
+        # manual 纠偏的检索圆心（map->lidar）：由 RViz /initialpose 换算而来。冷启动时
+        # 还没有 map->odom，估计不出当前 map 位姿，所以这个圆心只在这里保存。
+        self.manual_search_center_map_t_lidar: Optional[np.ndarray] = None
 
         # ---- 方案3（行进中周期纠偏）状态 ----
         self.running_correction_count = 0
@@ -834,6 +1023,15 @@ class BevplaceRelocalizationNode(Node):
                 10,
                 callback_group=self.trigger_cb_group,
             )
+        self.manual_pose_search_sub = None
+        if self.enable_manual_pose_search:
+            self.manual_pose_search_sub = self.create_subscription(
+                PoseWithCovarianceStamped,
+                self.manual_pose_search_topic,
+                self.manual_pose_search_callback,
+                10,
+                callback_group=self.trigger_cb_group,
+            )
         self.timer = self.create_timer(float(self.get_parameter("relocalization_period_sec").value), self.try_relocalize)
         # 方案3 的触发定时器：0.5s 轮询 odom->lidar 累计里程。
         # 放进 trigger_cb_group（和停靠触发订阅同组、与 try_relocalize 不同组）：
@@ -861,6 +1059,7 @@ class BevplaceRelocalizationNode(Node):
         # 回执对号入座（见 publish_candidates 里的负数哨兵）。verdict_seq 为 None = 老验证器
         # 不带这个字段，此时完全退回老行为，不做任何过滤。
         verdict_seq = self._verdict_attempt_seq(text)
+        self._record_verifier_verdict(verdict_seq, text)
         if (
             verdict_seq is not None
             and verdict_seq != self.awaiting_verdict_seq
@@ -1119,6 +1318,114 @@ class BevplaceRelocalizationNode(Node):
             f"radius={self.docking_correction_radius_m:.1f}m"
         )
 
+    # ======================== RViz 手动给定位置 → 局部关键帧搜索 ========================
+    def manual_pose_search_callback(self, msg: PoseWithCovarianceStamped) -> None:
+        """RViz 2D Pose Estimate（/initialpose）→ 以手动位姿为圆心做局部检索+验证。"""
+        pose = msg.pose.pose
+        map_t_base = homogeneous(
+            quaternion_to_matrix([
+                pose.orientation.x, pose.orientation.y,
+                pose.orientation.z, pose.orientation.w,
+            ]),
+            np.array([
+                pose.position.x, pose.position.y, pose.position.z,
+            ], dtype=np.float64),
+        )
+        frame_id = msg.header.frame_id.strip()
+        if frame_id and frame_id != self.map_frame:
+            try:
+                tf_msg = self.tf_buffer.lookup_transform(
+                    self.map_frame,
+                    frame_id,
+                    Time(),
+                    timeout=Duration(nanoseconds=100_000_000),
+                )
+            except TransformException as exc:
+                self.publish_status(
+                    f"manual_pose_search skip：手动位姿在 frame={frame_id}，"
+                    f"无法换算到 {self.map_frame}（{exc}）"
+                )
+                return
+            map_t_base = transform_from_tf(tf_msg) @ map_t_base
+        # 手动位姿是 base 系；关键帧数据库里的位置是 map->lidar，用当前 odom 链换算
+        # base->lidar 外参。TF 暂不可用时退回恒等（MID-360 外参 xy 偏移仅 5mm）。
+        base_t_lidar = np.eye(4, dtype=np.float64)
+        try:
+            odom_t_base = transform_from_tf(self.tf_buffer.lookup_transform(
+                self.odom_frame, self.base_frame, Time(),
+                timeout=Duration(nanoseconds=50_000_000),
+            ))
+            odom_t_lidar = transform_from_tf(self.tf_buffer.lookup_transform(
+                self.odom_frame, self.lidar_frame, Time(),
+                timeout=Duration(nanoseconds=50_000_000),
+            ))
+            base_t_lidar = np.linalg.inv(odom_t_base) @ odom_t_lidar
+        except TransformException:
+            pass
+        map_t_lidar = map_t_base @ base_t_lidar
+        self.start_manual_pose_search(map_t_base, map_t_lidar)
+
+    def start_manual_pose_search(
+        self, map_t_base: np.ndarray, map_t_lidar: np.ndarray
+    ) -> None:
+        """以手动位姿为圆心启动一轮局部检索（类停靠纠偏，但冷启动也可用）。
+
+        不要求 has_localized_once：手动点击本身提供了搜索圆心，正好用于全局定位失败时
+        人工给一个 8m 范围内的粗位置，再由 BEVPlace + verifier 精确定位。
+        """
+        if self.correction_active:
+            # 手动再次点击（或用新圆心重试）：直接结束上一轮，按新圆心重开。
+            self._end_correction("preempted_by_manual_pose_search")
+        self.manual_search_center_map_t_lidar = map_t_lidar.copy()
+        self.correction_active = True
+        self.correction_mode = "manual"
+        self.correction_attempts = 0
+        self.correction_saw_stop = False
+        self.correction_result = ""
+        self.correction_has_accept = False
+        self.correction_count += 1
+        self.correction_deadline_wall_sec = (
+            self.wall_now_sec() + self.manual_pose_search_timeout_sec
+        )
+        self.last_attempt_odom_t_lidar = None
+        self.last_attempt_stamp = None
+        self.last_attempt_wall_sec = None
+        self.waiting_motion_status_count = 0
+        self.awaiting_verifier = False
+        self.awaiting_verdict_seq = 0
+        self._skip_moving_log_count = 0
+        if not self.cloud_sub_active:
+            self._wakeup(reason="manual_pose_search")
+        else:
+            # 还醒着（全局搜索中途手动给点，或刚定位完）：清掉旧子图，按当前位置重攒
+            # 干净帧，并复位完成标志让 try_relocalize 继续跑。
+            self.localization_finished = False
+            self.awaiting_verifier = False
+            self.last_attempt_odom_t_lidar = None
+            self.last_attempt_stamp = None
+            self.last_attempt_wall_sec = None
+            self.last_frame_wall_sec = self.wall_now_sec()
+            self.cloud_stall_status_count = 0
+            with self._frames_lock:
+                self.frames.clear()
+            self._prev_frame_odom_t_lidar = None
+            self._prev_frame_stamp = None
+            self._is_stopped = True
+            self._consecutive_static_frames = 0
+            self._consecutive_moving_frames = 0
+        self.publish_status(
+            f"manual_pose_search start #{self.correction_count} "
+            f"center_map_xy={map_t_lidar[0, 3]:.2f},{map_t_lidar[1, 3]:.2f} "
+            f"radius={self.manual_pose_search_radius_m:.1f}m "
+            f"timeout={self.manual_pose_search_timeout_sec:.1f}s "
+            f"max_attempts={self.manual_pose_search_max_attempts}"
+        )
+        self.get_logger().info(
+            f"manual pose search #{self.correction_count} started at map "
+            f"({map_t_base[0, 3]:.2f}, {map_t_base[1, 3]:.2f}) "
+            f"radius={self.manual_pose_search_radius_m:.1f}m"
+        )
+
     # ======================== 方案3：行进中周期纠偏 ========================
     def _running_correction_tick(self) -> None:
         """每 0.5s 看一眼：定位过、车在走、跑够了里程，就发起一轮行进中纠偏。
@@ -1132,12 +1439,12 @@ class BevplaceRelocalizationNode(Node):
             or self.running_correction_mode == "disabled"
         ):
             return
+        if self.correction_active:
+            return
         # 进程被拉起后的恢复：0.5s 一拍就判断一次，比全局重定位的 relocalization_period_sec
         # 快得多；锚点还在就跳过全局检索，紧接着按行进中纠偏继续做局部修正。
         if not self.has_localized_once:
             self._adopt_existing_map_odom()
-            return
-        if self.correction_active:
             return
         try:
             tf_msg = self.tf_buffer.lookup_transform(
@@ -1210,48 +1517,62 @@ class BevplaceRelocalizationNode(Node):
             f"radius={self.running_correction_radius_m:.1f}m"
         )
 
-    # ---- 纠偏参数的按模式取值（"" 之外只有 docking / running 两种）----
+    # ---- 纠偏参数的按模式取值（"" 之外有 docking / running / manual 三种）----
     def _corr_is_running(self) -> bool:
         return self.correction_mode == "running"
 
+    def _corr_is_manual(self) -> bool:
+        return self.correction_mode == "manual"
+
     def _corr_label(self) -> str:
-        return "running_correction" if self._corr_is_running() else "docking_correction"
+        if self._corr_is_running():
+            return "running_correction"
+        if self._corr_is_manual():
+            return "manual_pose_search"
+        return "docking_correction"
 
     def _corr_radius_m(self) -> float:
-        return (
-            self.running_correction_radius_m if self._corr_is_running()
-            else self.docking_correction_radius_m
-        )
+        if self._corr_is_running():
+            return self.running_correction_radius_m
+        if self._corr_is_manual():
+            return self.manual_pose_search_radius_m
+        return self.docking_correction_radius_m
 
     def _corr_refine_radius_m(self) -> float:
-        return (
-            self.running_correction_refine_radius_m if self._corr_is_running()
-            else self.docking_correction_refine_radius_m
-        )
+        if self._corr_is_running():
+            return self.running_correction_refine_radius_m
+        if self._corr_is_manual():
+            return self.manual_pose_search_refine_radius_m
+        return self.docking_correction_refine_radius_m
 
     def _corr_retry_period_sec(self) -> float:
-        return (
-            self.running_correction_retry_period_sec if self._corr_is_running()
-            else self.docking_correction_retry_period_sec
-        )
+        if self._corr_is_running():
+            return self.running_correction_retry_period_sec
+        if self._corr_is_manual():
+            return self.manual_pose_search_retry_period_sec
+        return self.docking_correction_retry_period_sec
 
     def _corr_max_attempts(self) -> int:
-        return (
-            self.running_correction_max_attempts if self._corr_is_running()
-            else self.docking_correction_max_attempts
-        )
+        if self._corr_is_running():
+            return self.running_correction_max_attempts
+        if self._corr_is_manual():
+            return self.manual_pose_search_max_attempts
+        return self.docking_correction_max_attempts
 
     def _corr_require_stationary(self) -> bool:
-        return (
-            self.running_correction_require_stationary if self._corr_is_running()
-            else self.docking_correction_require_stationary
-        )
+        if self._corr_is_running():
+            return self.running_correction_require_stationary
+        if self._corr_is_manual():
+            # 手动点击可能发生在车还在微动/刚停下时，不额外等停稳确认。
+            return False
+        return self.docking_correction_require_stationary
 
     def _corr_fallback_to_global(self) -> bool:
-        return (
-            self.running_correction_fallback_to_global if self._corr_is_running()
-            else self.docking_correction_fallback_to_global
-        )
+        if self._corr_is_running():
+            return self.running_correction_fallback_to_global
+        if self._corr_is_manual():
+            return False
+        return self.docking_correction_fallback_to_global
 
     def _check_correction_deadline(self) -> None:
         """纠偏时限/成功/车辆又开走三种收工条件。"""
@@ -1262,11 +1583,25 @@ class BevplaceRelocalizationNode(Node):
         if self._is_stopped and self._consecutive_static_frames >= self.motion_stop_confirm_frames:
             self.correction_saw_stop = True
         elif self.correction_saw_stop and self._corr_require_stationary():
-            # 停稳过又动了 = 停靠时段结束（或操作员接管），此时再攒不出干净静止帧，
-            # 与其挂着每 4s 空转一次 torch+RANSAC，不如收工。
-            # 方案3（running）本来就要求「车在走」，这条绝对不能用。
-            self._end_correction("abort_moving")
-            return
+            # 停稳过又动了。
+            # 停靠触发条件比较提前（waypoint_docking 在 2m + ±10° 就发「停靠中」），
+            # 车可能只是短暂停一下、随后继续开到路径终点再真正停稳（2026-12-17
+            # 停靠 #4：触发后 0.7s 车又走了 1m，7s 后才到终点）。这种情况尚未提交过
+            # 任何修正尝试时不能直接 abort，否则真正停下后反而不会再触发；
+            # 清掉停稳标记、继续等下一次真正停稳（仍受 65s 总时限约束）。
+            # 如果已经发起过尝试/已经采纳过样本，或车真的离开停靠点，维持原行为收工。
+            if self.correction_attempts == 0 and not self.correction_has_accept:
+                self.correction_saw_stop = False
+                self.publish_status(
+                    f"{self._corr_label()} wait_next_stop：停靠触发后车又移动了，"
+                    "尚未提交修正尝试，清掉停稳标记，等下一次真正停稳后再检索"
+                )
+            else:
+                # 停稳过又动了 = 停靠时段结束（或操作员接管），此时再攒不出干净静止帧，
+                # 与其挂着每 4s 空转一次 torch+RANSAC，不如收工。
+                # 方案3（running）本来就要求「车在走」，这条绝对不能用。
+                self._end_correction("abort_moving")
+                return
         if self.wall_now_sec() >= self.correction_deadline_wall_sec:
             self._end_correction("timeout")
 
@@ -1280,6 +1615,10 @@ class BevplaceRelocalizationNode(Node):
         self.correction_mode = ""
         self.correction_result = reason
         self.awaiting_verifier = False
+        if self.awaiting_verdict_seq:
+            self._finalize_match_row(
+                self.awaiting_verdict_seq, f"correction_end_{reason}", ""
+            )
         if label == "running_correction":
             self.running_last_end_wall_sec = self.wall_now_sec()
         self.publish_status(
@@ -1326,6 +1665,8 @@ class BevplaceRelocalizationNode(Node):
         5s 周期快），try_relocalize 里也留一处兜底。
         """
         if self.has_localized_once or not self.resume_from_existing_map_odom:
+            return False
+        if self.correction_active:
             return False
         if not self._existing_map_odom_published():
             return False
@@ -1480,6 +1821,19 @@ class BevplaceRelocalizationNode(Node):
             )
             self.get_logger().info(
                 "BEVPlace++ woken up for running correction: re-subscribed to point cloud"
+            )
+        elif reason == "manual_pose_search":
+            center = self.manual_search_center_map_t_lidar
+            center_txt = (
+                f"{center[0, 3]:.2f},{center[1, 3]:.2f}" if center is not None else "unknown"
+            )
+            self.publish_status(
+                "BEVPlace++ 已唤醒（手动给定位置检索）：重新订阅点云，以 "
+                f"({center_txt}) 为圆心做 "
+                f"{self.manual_pose_search_radius_m:.1f}m 内局部检索。"
+            )
+            self.get_logger().info(
+                "BEVPlace++ woken up for manual pose search: re-subscribed to point cloud"
             )
         else:
             self.publish_status(
@@ -1824,11 +2178,33 @@ class BevplaceRelocalizationNode(Node):
             allowed = np.asarray(allowed_indices, dtype=np.int64)
             if allowed.size == 0:
                 return []
-            subset = distances[allowed]
-            order = np.argsort(subset)[: self.top_k_candidates]
-            return [(self.database[int(allowed[i])], float(subset[i])) for i in order]
-        order = np.argsort(distances)[: self.top_k_candidates]
-        return [(self.database[int(index)], float(distances[index])) for index in order]
+            candidate_indices = allowed[np.argsort(distances[allowed])]
+        else:
+            candidate_indices = np.argsort(distances)
+        # 按描述子距离从近到远挑候选；开启空间去重时，与已选候选平面距离小于
+        # candidate_min_separation_m 的关键帧直接跳过，避免 top-K 全是同一地点的
+        # 相邻重复关键帧（库关键帧间距约 0.2m，原本 top-16 常只是同一点前后 3m 的 16 帧）。
+        selected: List[int] = []
+        selected_xy: List[np.ndarray] = []
+        separation = self.candidate_min_separation_m
+        separation_sq = separation * separation
+        for index in candidate_indices:
+            db_index = int(index)
+            if separation > 0.0:
+                xy = self.database[db_index].map_t_lidar[:2, 3]
+                too_close = False
+                for chosen_xy in selected_xy:
+                    delta = xy - chosen_xy
+                    if float(delta[0] * delta[0] + delta[1] * delta[1]) < separation_sq:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+                selected_xy.append(xy)
+            selected.append(db_index)
+            if len(selected) >= self.top_k_candidates:
+                break
+        return [(self.database[i], float(distances[i])) for i in selected]
 
     def nearby_keyframe_indices(self, center_map: np.ndarray, radius_m: float) -> np.ndarray:
         """返回与给定 map->lidar 位姿平移量距离 <= radius_m 的关键帧在数据库中的下标。"""
@@ -1863,26 +2239,59 @@ class BevplaceRelocalizationNode(Node):
         「当前 map->odom × 当前 odom 位姿」，只要 TF 在就成立。
         """
         local_mode = correction_mode or (self.enable_odom_local_search and self.has_localized_once)
+        search_info = {
+            "search_mode": "",
+            "nearby_count": 0,
+            "radius_m": 0.0,
+            "center_x": 0.0,
+            "center_y": 0.0,
+        }
         if local_mode:
+            search_info["search_mode"] = "local"
             radius = self._corr_radius_m() if correction_mode else self.local_search_radius_m
+            search_info["radius_m"] = round(float(radius), 2)
             refine_radius = self._corr_refine_radius_m()
             if correction_mode and self.correction_has_accept and refine_radius > 0.0:
                 # 本次纠偏已有一个样本过门：后续只在前一结果附近确认，不再重新赌一个地点。
                 radius = min(radius, refine_radius)
+                search_info["radius_m"] = round(float(radius), 2)
             fallback_to_global = (
                 self._corr_fallback_to_global()
                 if correction_mode
                 else self.local_search_fallback_to_global
             )
-            map_t_lidar = self.estimate_current_map_position(odom_t_lidar)
+            if (
+                correction_mode
+                and self._corr_is_manual()
+                and not self.correction_has_accept
+                and self.manual_search_center_map_t_lidar is not None
+            ):
+                # 手动给定位置：第一轮以 RViz 点击的位姿为圆心，不依赖 map->odom
+                # （冷启动时 map->odom 还不存在，这正是该模式要解决的场景）。
+                map_t_lidar = self.manual_search_center_map_t_lidar
+            else:
+                map_t_lidar = self.estimate_current_map_position(odom_t_lidar)
+                if (
+                    map_t_lidar is None
+                    and correction_mode
+                    and self._corr_is_manual()
+                    and self.manual_search_center_map_t_lidar is not None
+                ):
+                    # 已采纳过一个样本但 map->odom TF 还没追上：继续用手动圆心。
+                    map_t_lidar = self.manual_search_center_map_t_lidar
             if map_t_lidar is not None:
+                search_info["center_x"] = round(float(map_t_lidar[0, 3]), 3)
+                search_info["center_y"] = round(float(map_t_lidar[1, 3]), 3)
                 nearby = self.nearby_keyframe_indices(map_t_lidar, radius)
+                search_info["nearby_count"] = int(nearby.size)
                 if nearby.size > 0:
                     self.publish_status(
                         f"odom_local_search nearby={nearby.size} radius={radius:.1f}m "
                         f"center={map_t_lidar[0, 3]:.2f},{map_t_lidar[1, 3]:.2f}"
                         f"{' correction=true' if correction_mode else ''}"
+                        f"{' manual=true' if correction_mode and self._corr_is_manual() else ''}"
                     )
+                    self._last_search_info = search_info
                     return "local", self.top_k(descriptor, allowed_indices=nearby)
                 self.publish_status(
                     f"odom_local_search empty nearby=0 radius={radius:.1f}m "
@@ -1890,13 +2299,17 @@ class BevplaceRelocalizationNode(Node):
                     f"{' correction=true' if correction_mode else ''}"
                 )
                 if not fallback_to_global:
+                    self._last_search_info = search_info
                     return "local", []
             else:
                 if correction_mode:
                     # 纠偏必须是「就地小修」，没有 map->odom 就没有圆心，宁可放弃。
                     self.publish_status(f"{self._corr_label()} abort_no_map_to_odom：TF 不可用")
+                    self._last_search_info = search_info
                     return "local", []
                 self.publish_status("odom_local_search map->odom 不可用，改用全局检索。")
+        search_info["search_mode"] = "global"
+        self._last_search_info = search_info
         return "global", self.top_k(descriptor)
 
     def score_retrieval(
@@ -1905,26 +2318,44 @@ class BevplaceRelocalizationNode(Node):
         query_local_feat: np.ndarray,
         odom_t_lidar: np.ndarray,
         retrieval: Sequence[Tuple[DatabaseEntry, float]],
-    ) -> Tuple[List[CandidateResult], int]:
+        stage: str = "primary",
+    ) -> Tuple[List[CandidateResult], int, List[Dict[str, object]]]:
         candidates: List[CandidateResult] = []
+        diagnostics: List[Dict[str, object]] = []
         fallback_count = 0
         for entry, distance in retrieval:
+            diag: Dict[str, object] = {
+                "stage": stage,
+                "id": int(entry.keyframe_id),
+                "desc": round(float(distance), 4),
+                "x": round(float(entry.map_t_lidar[0, 3]), 2),
+                "y": round(float(entry.map_t_lidar[1, 3]), 2),
+            }
             if distance > self.max_descriptor_distance:
+                diag["skip"] = "desc_threshold"
+                diagnostics.append(diag)
                 continue
             db_t_query, inliers, ratio = self.estimate_bev_ransac(query_image, query_local_feat, entry)
+            diag["inliers"] = int(inliers)
+            diag["ratio"] = round(float(ratio), 3)
             if db_t_query is None:
                 self.publish_status(
                     f"reject_ransac id={entry.keyframe_id} desc={distance:.4f} inliers={inliers} ratio={ratio:.2f}"
                 )
                 if not self.enable_descriptor_gicp_fallback or fallback_count >= self.descriptor_gicp_fallback_top_k:
+                    diag["src"] = "ransac_fail"
+                    diagnostics.append(diag)
                     continue
                 # 全局描述子只确定地点。先把数据库关键帧位姿作为位置初值，
                 # 航向不确定性由 verifier 的多 yaw small_gicp 搜索处理。
                 db_t_query = np.eye(4, dtype=np.float64)
                 fallback_count += 1
                 initial_source = "descriptor_keyframe"
+                diag["fallback"] = True
             else:
                 initial_source = "rein_ransac"
+            diag["src"] = initial_source
+            diagnostics.append(diag)
             map_t_lidar = entry.map_t_lidar @ db_t_query
             map_t_odom = map_t_lidar @ np.linalg.inv(odom_t_lidar)
             # 导航发布只保留平面 3DoF，z/roll/pitch 后续交给 GICP/NDT 验证再决定。
@@ -1941,7 +2372,7 @@ class BevplaceRelocalizationNode(Node):
                     initial_source,
                 )
             )
-        return candidates, fallback_count
+        return candidates, fallback_count, diagnostics
 
     def sample_local_descriptors(
         self,
@@ -2010,6 +2441,443 @@ class BevplaceRelocalizationNode(Node):
         db_t_query = planar_transform(float(rigid[0, 2]), float(rigid[1, 2]), yaw)
         return db_t_query, inliers, ratio
 
+    # ======================== 每次匹配尝试的 CSV 日志 ========================
+    def _submap_stats(self) -> Dict[str, float]:
+        """当前累积子图的帧数/时间跨度/传感器位移跨度（用于和离线库对照）。"""
+        with self._frames_lock:
+            frames = list(self.frames)
+        if not frames:
+            return {"frames": 0, "span_sec": 0.0, "span_xy_m": 0.0, "frame_age_sec": 0.0}
+        latest = frames[-1]
+        now_wall = self.wall_now_sec()
+        cutoff = latest.stamp.nanoseconds - int(self.local_submap_duration_sec * 1e9)
+        window = [f for f in frames if f.stamp.nanoseconds >= cutoff]
+        if self.enable_submap_age_guard:
+            window = [
+                f for f in window
+                if f.arrival_wall_sec <= 0.0
+                or (now_wall - f.arrival_wall_sec) <= self.max_frame_age_sec
+            ]
+        if not window:
+            window = [latest]
+        stamps = [f.stamp.nanoseconds for f in window]
+        span_sec = (max(stamps) - min(stamps)) / 1e9 if len(window) > 1 else 0.0
+        ref = latest.odom_t_lidar[:2, 3]
+        rel = np.array([f.odom_t_lidar[:2, 3] - ref for f in window], dtype=np.float64)
+        if len(window) > 1:
+            diff = rel[:, None, :] - rel[None, :, :]
+            span_xy_m = float(np.sqrt(np.sum(diff * diff, axis=-1)).max())
+        else:
+            span_xy_m = 0.0
+        frame_age = (
+            max(0.0, now_wall - latest.arrival_wall_sec)
+            if latest.arrival_wall_sec > 0.0 else 0.0
+        )
+        return {
+            "frames": len(window),
+            "span_sec": round(span_sec, 3),
+            "span_xy_m": round(span_xy_m, 3),
+            "frame_age_sec": round(frame_age, 3),
+        }
+
+    def _nearest_spatial_keyframe_entries(
+        self,
+        center_xy: np.ndarray,
+        radius_m: float,
+        limit: int,
+    ) -> List[DatabaseEntry]:
+        """按 map 平面距离取离圆心最近的 limit 个关键帧（位置去重避免相邻重复帧）。"""
+        if limit <= 0 or not self.database:
+            return []
+        positions = np.array(
+            [entry.map_t_lidar[:2, 3] for entry in self.database], dtype=np.float64
+        )
+        distances = np.linalg.norm(positions - center_xy[None, :], axis=1)
+        order = np.argsort(distances)
+        selected: List[DatabaseEntry] = []
+        selected_xy: List[np.ndarray] = []
+        separation = self.candidate_min_separation_m
+        separation_sq = separation * separation
+        for index in order:
+            if float(distances[int(index)]) > radius_m:
+                break
+            xy = positions[int(index)]
+            if separation > 0.0:
+                too_close = False
+                for chosen_xy in selected_xy:
+                    delta = xy - chosen_xy
+                    if float(delta[0] * delta[0] + delta[1] * delta[1]) < separation_sq:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+                selected_xy.append(xy)
+            selected.append(self.database[int(index)])
+            if len(selected) >= limit:
+                break
+        return selected
+
+    def _build_nearest_keyframe_candidates(
+        self,
+        descriptor: np.ndarray,
+        query_image: np.ndarray,
+        query_local_feat: np.ndarray,
+        odom_t_lidar: np.ndarray,
+        search_info: Dict[str, object],
+    ) -> Tuple[List[CandidateResult], List[Dict[str, object]]]:
+        """为局部搜索预留一半 GICP 名额：取圆心附近空间最近的关键帧作为候选。"""
+        if self.nearest_keyframe_quota_ratio <= 0.0:
+            return [], []
+        if search_info.get("search_mode") != "local":
+            return [], []
+        try:
+            center_x = float(search_info["center_x"])
+            center_y = float(search_info["center_y"])
+            radius_m = float(search_info["radius_m"])
+        except (KeyError, TypeError, ValueError):
+            return [], []
+        if radius_m <= 0.0:
+            return [], []
+        slots = min(self.verifier_candidate_slots, max(1, self.top_k_candidates))
+        quota = int(round(slots * self.nearest_keyframe_quota_ratio))
+        if quota <= 0:
+            return [], []
+        entries = self._nearest_spatial_keyframe_entries(
+            np.array([center_x, center_y], dtype=np.float64), radius_m, quota
+        )
+        current_map_pose = self.estimate_current_map_position(odom_t_lidar)
+        results: List[CandidateResult] = []
+        diagnostics: List[Dict[str, object]] = []
+        for entry in entries:
+            try:
+                diff = entry.descriptor.astype(np.float32) - descriptor.astype(np.float32)
+                desc_dist = float(np.sum(diff * diff))
+            except Exception:
+                desc_dist = float("nan")
+            db_t_query, inliers, ratio = self.estimate_bev_ransac(
+                query_image, query_local_feat, entry
+            )
+            diag: Dict[str, object] = {
+                "stage": "nearest_quota",
+                "id": int(entry.keyframe_id),
+                "desc": round(desc_dist, 4) if math.isfinite(desc_dist) else "",
+                "x": round(float(entry.map_t_lidar[0, 3]), 2),
+                "y": round(float(entry.map_t_lidar[1, 3]), 2),
+                "inliers": int(inliers),
+                "ratio": round(float(ratio), 3),
+                "nearest": True,
+            }
+            if db_t_query is None:
+                # RANSAC 失败时用关键帧位置作为初值；朝向优先沿用当前 map 位姿的
+                # 航向（停靠点原地转向后车头朝向可能和建图关键帧差很多，旧版直接
+                # 用关键帧朝向会被 verifier ±5° yaw 搜索限制卡死）。
+                if current_map_pose is not None:
+                    desired = planar_transform(
+                        float(entry.map_t_lidar[0, 3]),
+                        float(entry.map_t_lidar[1, 3]),
+                        yaw_from_transform(current_map_pose),
+                    )
+                    db_t_query = np.linalg.inv(entry.map_t_lidar) @ desired
+                    diag["fallback_yaw"] = "current_map"
+                else:
+                    db_t_query = np.eye(4, dtype=np.float64)
+                    diag["fallback_yaw"] = "keyframe"
+                initial_source = "nearest_keyframe"
+                diag["fallback"] = True
+            else:
+                initial_source = "nearest_ransac"
+            diag["src"] = initial_source
+            diagnostics.append(diag)
+            map_t_lidar = entry.map_t_lidar @ db_t_query
+            map_t_odom = map_t_lidar @ np.linalg.inv(odom_t_lidar)
+            planar_map_t_odom = planar_transform(
+                float(map_t_odom[0, 3]),
+                float(map_t_odom[1, 3]),
+                yaw_from_transform(map_t_odom),
+            )
+            results.append(
+                CandidateResult(
+                    entry,
+                    desc_dist if math.isfinite(desc_dist) else 999.0,
+                    inliers,
+                    ratio,
+                    db_t_query,
+                    map_t_lidar,
+                    planar_map_t_odom,
+                    initial_source,
+                )
+            )
+        return results, diagnostics
+
+    def _merge_candidates_with_quota(
+        self,
+        descriptor_candidates: Sequence[CandidateResult],
+        nearest_candidates: Sequence[CandidateResult],
+    ) -> List[CandidateResult]:
+        """前 verifier_candidate_slots 个里给最近关键帧留 quota 个名额，其余按描述子顺序。"""
+        slots = min(self.verifier_candidate_slots, max(1, self.top_k_candidates))
+        ordered: List[CandidateResult] = []
+        seen_ids = set()
+        for candidate in nearest_candidates[:slots]:
+            kid = int(candidate.entry.keyframe_id)
+            if kid in seen_ids:
+                continue
+            ordered.append(candidate)
+            seen_ids.add(kid)
+        for candidate in descriptor_candidates:
+            if len(ordered) >= slots:
+                break
+            kid = int(candidate.entry.keyframe_id)
+            if kid in seen_ids:
+                continue
+            ordered.append(candidate)
+            seen_ids.add(kid)
+        for candidate in descriptor_candidates:
+            if len(ordered) >= self.top_k_candidates:
+                break
+            kid = int(candidate.entry.keyframe_id)
+            if kid in seen_ids:
+                continue
+            ordered.append(candidate)
+            seen_ids.add(kid)
+        return ordered
+
+    def _new_match_row(
+        self,
+        attempt_mode: str,
+        attempt_label: str,
+        attempt_number: int,
+        stats: Dict[str, float],
+        query_points: int,
+        query_bev_nonzero: int,
+        node_elapsed_sec: float,
+        search_info: Dict[str, object],
+        retrieval_count: int,
+        fallback_used: bool,
+        fallback_count: int,
+        candidate_debug: List[Dict[str, object]],
+        candidates: Sequence[CandidateResult],
+    ) -> Dict[str, object]:
+        row: Dict[str, object] = {col: "" for col in MATCH_LOG_COLUMNS}
+        row.update({
+            "run_id": self.match_log_run_id,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "event": "attempt",
+            "attempt_number": int(attempt_number),
+            "mode": attempt_mode,
+            "attempt_label": attempt_label,
+            "frames": stats["frames"],
+            "frame_age_sec": stats["frame_age_sec"],
+            "submap_span_sec": stats["span_sec"],
+            "submap_span_xy_m": stats["span_xy_m"],
+            "query_points": int(query_points),
+            "query_bev_nonzero": int(query_bev_nonzero),
+            "search_mode": search_info.get("search_mode", ""),
+            "nearby_count": search_info.get("nearby_count", ""),
+            "retrieval_count": int(retrieval_count),
+            "radius_m": search_info.get("radius_m", ""),
+            "center_x": search_info.get("center_x", ""),
+            "center_y": search_info.get("center_y", ""),
+            "fallback_used": bool(fallback_used),
+            "fallback_count": int(fallback_count),
+            "ransac_pass_count": sum(
+                1
+                for candidate in candidates
+                if candidate.initial_source in ("rein_ransac", "nearest_ransac")
+            ),
+            "node_elapsed_sec": round(float(node_elapsed_sec), 3),
+            "candidate_details": json.dumps(
+                candidate_debug, ensure_ascii=False, separators=(",", ":")
+            ),
+        })
+        if candidates:
+            best = candidates[0]
+            row.update({
+                "best_candidate_id": int(best.entry.keyframe_id),
+                "best_desc": round(float(best.descriptor_distance), 4),
+                "best_inliers": int(best.ransac_inliers),
+                "best_ratio": round(float(best.ransac_ratio), 3),
+                "best_initial": best.initial_source,
+                "best_map_odom_x": round(float(best.map_t_odom[0, 3]), 3),
+                "best_map_odom_y": round(float(best.map_t_odom[1, 3]), 3),
+                "best_map_odom_yaw_deg": round(
+                    math.degrees(yaw_from_transform(best.map_t_odom)), 3
+                ),
+            })
+        return row
+
+    def _lookup_map_t_odom_matrix(self) -> Optional[np.ndarray]:
+        """取当前 anchor map->odom（用于计算本次修正前后机器人 map 位姿的变化）。"""
+        try:
+            tf_msg = self.tf_buffer.lookup_transform(
+                self.map_frame,
+                self.odom_frame,
+                Time(),
+                timeout=Duration(nanoseconds=50_000_000),
+            )
+        except TransformException:
+            return None
+        return transform_from_tf(tf_msg)
+
+    def _write_match_row_locked(self, row: Dict[str, object]) -> None:
+        if not self.enable_match_log or self.match_log_writer is None:
+            return
+        try:
+            self.match_log_writer.writerow(
+                {col: row.get(col, "") for col in MATCH_LOG_COLUMNS}
+            )
+            if self.match_log_file is not None:
+                self.match_log_file.flush()
+        except Exception as exc:
+            self.enable_match_log = False
+            self.get_logger().warn(
+                f"BEVPlace match log write failed ({type(exc).__name__}: {exc})，"
+                "后续不再写匹配 CSV"
+            )
+
+    def _write_match_row(self, row: Dict[str, object]) -> None:
+        with self.match_log_lock:
+            self._write_match_row_locked(row)
+
+    def _finalize_match_row(self, seq: int, result: str, detail: str) -> None:
+        """把已提交尝试的 verifier 结论补进对应行并落盘。"""
+        with self.match_log_lock:
+            pending = self._pending_match_rows.pop(int(seq), None)
+            if pending is None:
+                prior = self._resolved_match_rows.get(int(seq))
+                if prior is None:
+                    return
+                row = dict(prior["row"])
+                row["event"] = "late_verdict"
+                for column in (
+                    "verifier_result", "verdict_latency_sec", "verifier_rank",
+                    "verifier_candidate_id", "fitness", "overlap", "overlap_st",
+                    "overlap_ts", "yaw_corr", "z_fix", "runner_id", "runner_sep",
+                    "agg", "published", "verifier_map_odom_x", "verifier_map_odom_y",
+                    "verifier_map_odom_yaw_deg", "published_map_odom_x",
+                    "published_map_odom_y", "published_map_odom_yaw_deg",
+                    "correction_dx_m", "correction_dy_m", "correction_dyaw_deg",
+                    "yaw_only", "yaw_raw_delta_deg", "yaw_applied_delta_deg",
+                    "xy_withheld_m", "verdict_detail",
+                ):
+                    row[column] = ""
+                pending = {
+                    "row": row,
+                    "published_wall_sec": prior.get("published_wall_sec", self.wall_now_sec()),
+                    "anchor_before_matrix": prior.get("anchor_before_matrix"),
+                    "odom_t_lidar": prior.get("odom_t_lidar"),
+                }
+            row = pending["row"]
+            row["verifier_result"] = result
+            row["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            published_wall = float(pending.get("published_wall_sec", self.wall_now_sec()))
+            row["verdict_latency_sec"] = round(
+                max(0.0, self.wall_now_sec() - published_wall), 3
+            )
+            if detail:
+                row["verdict_detail"] = detail
+            if "bevplace_verifier accept" in (detail or ""):
+                patterns = {
+                    "verifier_rank": r"\brank=(\d+)",
+                    "verifier_candidate_id": r"\bcandidate_id=(\d+)",
+                    "fitness": r"\bfitness=([-+0-9.eE]+)",
+                    "overlap": r"\boverlap=([-+0-9.eE]+)",
+                    "overlap_st": r"\boverlap_st=([-+0-9.eE]+)",
+                    "overlap_ts": r"\boverlap_ts=([-+0-9.eE]+)",
+                    "yaw_corr": r"\byaw_corr=([-+0-9.eE]+)",
+                    "z_fix": r"\bz_fix=([-+0-9.eE]+)",
+                    "runner_id": r"\brunner_id=(\d+)",
+                    "runner_sep": r"\brunner_sep=([-+0-9.eE]+)",
+                    "agg": r"\bagg=(\d+/\d+)",
+                }
+                for column, pattern in patterns.items():
+                    match = re.search(pattern, detail)
+                    if match:
+                        row[column] = match.group(1)
+                published_match = re.search(r"\bpublished=(true|false)", detail)
+                if published_match:
+                    row["published"] = published_match.group(1)
+                for key, prefix in (
+                    ("map_odom_xyzyaw", "verifier_map_odom"),
+                    ("pub_xyzyaw", "published_map_odom"),
+                ):
+                    vec_match = re.search(rf"\b{key}=\[([^\]]+)\]", detail)
+                    if not vec_match:
+                        continue
+                    parts = [p.strip() for p in vec_match.group(1).split(",")]
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        vx, vy, vyaw = float(parts[0]), float(parts[1]), float(parts[3])
+                    except ValueError:
+                        continue
+                    row[f"{prefix}_x"] = round(vx, 3)
+                    row[f"{prefix}_y"] = round(vy, 3)
+                    row[f"{prefix}_yaw_deg"] = round(vyaw, 3)
+                if "yaw_only=on" in detail:
+                    row["yaw_only"] = True
+                    for column, pattern in (
+                        ("yaw_raw_delta_deg", r"\bdyaw_raw=([-+0-9.eE]+)deg"),
+                        ("yaw_applied_delta_deg", r"\bdyaw_applied=([-+0-9.eE]+)deg"),
+                        ("xy_withheld_m", r"\bxy_withheld=([-+0-9.eE]+)m"),
+                    ):
+                        match = re.search(pattern, detail)
+                        if match:
+                            row[column] = match.group(1)
+                # 定位修正效果 = 本轮实际发布的 map->odom 目标值作用在机器人位上后，
+                # 相对本轮开始前 anchor 的位移/航向变化（车静止时即锚点变化量）。
+                try:
+                    pub_x = float(row.get("published_map_odom_x", ""))
+                    pub_y = float(row.get("published_map_odom_y", ""))
+                    pub_yaw = float(row.get("published_map_odom_yaw_deg", ""))
+                    anchor = pending.get("anchor_before_matrix")
+                    odom_t_lidar = pending.get("odom_t_lidar")
+                    if anchor is not None and odom_t_lidar is not None:
+                        pub_matrix = planar_transform(pub_x, pub_y, math.radians(pub_yaw))
+                        pose_before = anchor @ odom_t_lidar
+                        pose_after = pub_matrix @ odom_t_lidar
+                        dyaw_deg = math.degrees(
+                            yaw_from_transform(pose_after) - yaw_from_transform(pose_before)
+                        )
+                        dyaw_deg = (dyaw_deg + 180.0) % 360.0 - 180.0
+                        row["correction_dx_m"] = round(
+                            float(pose_after[0, 3] - pose_before[0, 3]), 3
+                        )
+                        row["correction_dy_m"] = round(
+                            float(pose_after[1, 3] - pose_before[1, 3]), 3
+                        )
+                        row["correction_dyaw_deg"] = round(dyaw_deg, 3)
+                except (TypeError, ValueError):
+                    pass
+            self._write_match_row_locked(row)
+            self._resolved_match_rows[int(seq)] = {
+                "row": dict(row),
+                "published_wall_sec": published_wall,
+                "anchor_before_matrix": pending.get("anchor_before_matrix"),
+                "odom_t_lidar": pending.get("odom_t_lidar"),
+            }
+            if len(self._resolved_match_rows) > 200:
+                self._resolved_match_rows.pop(next(iter(self._resolved_match_rows)))
+
+    def _record_verifier_verdict(self, verdict_seq: Optional[int], text: str) -> None:
+        if "bevplace_verifier accept" in text:
+            result = "accept"
+        elif "bevplace_verifier reject" in text:
+            result = "reject"
+        elif "bevplace_verifier consistency_pending" in text:
+            result = "consistency_pending"
+        elif "bevplace_verifier consistency_reject" in text:
+            result = "consistency_reject"
+        else:
+            return
+        seq = verdict_seq if verdict_seq is not None else self.awaiting_verdict_seq
+        if seq is None:
+            return
+        seq = int(seq)
+        if seq <= 0:
+            return
+        self._finalize_match_row(seq, result, text)
+
     def try_relocalize(self) -> None:
         if self.localization_finished or not self.cloud_sub_active:
             return
@@ -2054,6 +2922,7 @@ class BevplaceRelocalizationNode(Node):
             and not self._is_stopped
             and self.has_localized_once
             and not self._corr_is_running()
+            and not self._corr_is_manual()
         ):
             self._skip_moving_log_count += 1
             if self._skip_moving_log_count % 5 == 1:
@@ -2064,6 +2933,12 @@ class BevplaceRelocalizationNode(Node):
             wait_sec = (self.get_clock().now().nanoseconds - self.verifier_wait_started_ns) / 1e9
             if wait_sec < self.verifier_result_timeout_sec:
                 return
+            if self.awaiting_verdict_seq:
+                self._finalize_match_row(
+                    self.awaiting_verdict_seq,
+                    "verifier_timeout",
+                    f"wait={wait_sec:.3f}s timeout={self.verifier_result_timeout_sec:.1f}s",
+                )
             self.awaiting_verifier = False
             self.publish_status(
                 f"auto_retry attempt={self.attempt_count} verifier_timeout={wait_sec:.1f}s wait_odom_motion"
@@ -2073,7 +2948,7 @@ class BevplaceRelocalizationNode(Node):
         # 「停—转—停」的假静止会把子图反复清空，只拿 7~10 帧去检索时 BEVPlace 结果会乱跳
         # （desc 0.23~0.40、内点比 0.08~0.19），验证器必然判不一致，白跑一次 torch 推理。
         # 首次定位例外：冷启动要尽快出车，不等攒帧。
-        if self.has_localized_once:
+        if self.has_localized_once and not self._corr_is_manual():
             with self._frames_lock:
                 attempt_frame_count = len(self.frames)
                 span_sec = 0.0
@@ -2096,10 +2971,12 @@ class BevplaceRelocalizationNode(Node):
                 return
         self._waiting_frames_status_count = 0
 
+        attempt_t0 = self.wall_now_sec()
         built = self.build_current_local_bev()
         if built is None:
             return
         query_image, registration_points, odom_t_lidar, stamp = built
+        submap_stats = self._submap_stats()
 
         moved, translation, yaw_deg = self.moved_since_last_attempt(odom_t_lidar)
         # 静止重试计时同时看「墙上时钟」和「点云时钟」，取较大者：
@@ -2166,6 +3043,9 @@ class BevplaceRelocalizationNode(Node):
         # 在 attempt 起点锁存模式：检索期间即使停靠纠偏抢占了 running，
         # 这一轮的候选也仍然按 running 标记，不能被停靠纠偏认领。
         attempt_mode = self.correction_mode if self.correction_active else "auto_retry"
+        # 锁存本轮纠偏序号：检索/推理要几秒，期间如果用户又点了一次 /initialpose
+        # （或停靠纠偏抢占了 running），这一轮的圆心/模式已经作废，结果必须丢弃。
+        attempt_correction_count = self.correction_count if self.correction_active else -1
         # frame_age = 这次尝试用的子图「内容有多旧」；exact/fallback = 这份 odom 是按
         # 该帧自己的 stamp 精确查到的、还是回退到「最新 TF」凑的。这两个数就是
         # 「BEVPlace 拿到的 odom 是不是这一帧对应的时刻」的直接证据。
@@ -2189,8 +3069,10 @@ class BevplaceRelocalizationNode(Node):
         search_mode, retrieval = self.select_retrieval(
             descriptor, odom_t_lidar, correction_mode=self.correction_active
         )
-        candidates, fallback_count = self.score_retrieval(
-            query_image, query_local_feat, odom_t_lidar, retrieval
+        search_info = getattr(self, "_last_search_info", {}) or {}
+        retrieval_count = len(retrieval)
+        candidates, fallback_count, candidate_debug = self.score_retrieval(
+            query_image, query_local_feat, odom_t_lidar, retrieval, stage=search_mode
         )
         # 兜底全局搜索也要按模式分开：纠偏（停靠/行进中）默认不许回退全局（一旦回退
         # 就可能跳到相似的另一条走廊），常规重定位仍按 local_search_fallback_to_global。
@@ -2199,22 +3081,91 @@ class BevplaceRelocalizationNode(Node):
             if self.correction_active
             else self.local_search_fallback_to_global
         )
+        fallback_used = False
         if not candidates and search_mode == "local" and fallback_allowed:
             self.publish_status("odom_local_search 附近关键帧无通过候选，回退全局搜索重试。")
-            candidates, fallback_count = self.score_retrieval(
-                query_image, query_local_feat, odom_t_lidar, self.top_k(descriptor)
+            fallback_used = True
+            candidates, fallback_count, fallback_debug = self.score_retrieval(
+                query_image, query_local_feat, odom_t_lidar, self.top_k(descriptor),
+                stage="global_fallback",
             )
+            candidate_debug.extend(fallback_debug)
+        # 退化走廊里 RANSAC 内点数是噪声，错误的同走廊邻居能拿到更多内点、把正确帧压到后面；
+        # 改为描述子距离优先(低距离=更像正确地点)，内点只作并列时的次级排序。
+        candidates.sort(key=lambda item: (item.descriptor_distance, -item.ransac_inliers))
+        # 局部搜索时预留一半 GICP 名额给圆心附近空间最近的关键帧，避免描述子排序把
+        # 真正近邻挤出 top-8（2026-12-16 停靠点 #4/#5 就是近邻完全没进候选）。
+        nearest_candidates, nearest_debug = self._build_nearest_keyframe_candidates(
+            descriptor, query_image, query_local_feat, odom_t_lidar, search_info
+        )
+        if nearest_debug:
+            candidate_debug.extend(nearest_debug)
+            self.publish_status(
+                f"nearest_keyframe_quota selected={len(nearest_candidates)} "
+                f"ids={[int(candidate.entry.keyframe_id) for candidate in nearest_candidates]}"
+            )
+        if nearest_candidates:
+            candidates = self._merge_candidates_with_quota(candidates, nearest_candidates)
+        node_elapsed_sec = self.wall_now_sec() - attempt_t0
         if not candidates:
+            match_row = self._new_match_row(
+                attempt_mode, attempt_label, self.attempt_count, submap_stats,
+                int(registration_points.shape[0]), int(np.count_nonzero(query_image)),
+                node_elapsed_sec, search_info, retrieval_count, fallback_used,
+                fallback_count, candidate_debug, candidates,
+            )
+            match_row["verifier_result"] = "no_candidates"
+            match_row["verdict_detail"] = (
+                f"search_mode={search_mode} retrieval={retrieval_count} "
+                f"fallback_used={fallback_used}"
+            )
+            self._write_match_row(match_row)
             self.publish_status(
                 f"BEVPlace++匹配失败：第 {self.attempt_count} 次没有满足距离门限的描述子候选，"
                 "等待 odom 运动或静止重试周期后使用最新点云重试。"
             )
             return
-        # 退化走廊里 RANSAC 内点数是噪声，错误的同走廊邻居能拿到更多内点、把正确帧压到后面；
-        # 改为描述子距离优先(低距离=更像正确地点)，内点只作并列时的次级排序。
-        candidates.sort(key=lambda item: (item.descriptor_distance, -item.ransac_inliers))
+        match_row = self._new_match_row(
+            attempt_mode, attempt_label, self.attempt_count, submap_stats,
+            int(registration_points.shape[0]), int(np.count_nonzero(query_image)),
+            node_elapsed_sec, search_info, retrieval_count, fallback_used,
+            fallback_count, candidate_debug, candidates,
+        )
+        current_mode_after = self.correction_mode if self.correction_active else "auto_retry"
+        current_count_after = self.correction_count if self.correction_active else -1
+        if (
+            attempt_mode != current_mode_after
+            or attempt_correction_count != current_count_after
+        ):
+            match_row["verifier_result"] = "discard_attempt"
+            match_row["verdict_detail"] = (
+                f"mode_changed {attempt_mode}#{attempt_correction_count}->"
+                f"{current_mode_after}#{current_count_after}"
+            )
+            self._write_match_row(match_row)
+            self.publish_status(
+                f"discard_attempt mode_changed {attempt_mode}#{attempt_correction_count}→"
+                f"{current_mode_after}#{current_count_after}：本轮候选基于旧圆心/旧任务，"
+                "不提交验证，等待新任务下一轮检索"
+            )
+            return
+        anchor_before = self._lookup_map_t_odom_matrix()
+        if anchor_before is not None:
+            match_row["anchor_before_x"] = round(float(anchor_before[0, 3]), 3)
+            match_row["anchor_before_y"] = round(float(anchor_before[1, 3]), 3)
+            match_row["anchor_before_yaw_deg"] = round(
+                math.degrees(yaw_from_transform(anchor_before)), 3
+            )
         self.publish_source_cloud(registration_points, stamp)
-        self.publish_candidates(candidates, stamp, attempt_mode)
+        seq = self.publish_candidates(candidates, stamp, attempt_mode)
+        match_row["attempt_seq"] = int(seq)
+        with self.match_log_lock:
+            self._pending_match_rows[int(seq)] = {
+                "row": match_row,
+                "published_wall_sec": self.wall_now_sec(),
+                "anchor_before_matrix": anchor_before,
+                "odom_t_lidar": odom_t_lidar,
+            }
         self.awaiting_verifier = True
         self.verifier_wait_started_ns = self.get_clock().now().nanoseconds
         best = candidates[0]
@@ -2254,7 +3205,7 @@ class BevplaceRelocalizationNode(Node):
         )
 
     def publish_candidates(
-        self, candidates: Sequence[CandidateResult], stamp: Time, attempt_mode: str) -> None:
+        self, candidates: Sequence[CandidateResult], stamp: Time, attempt_mode: str) -> int:
         selected = list(candidates[: self.top_k_candidates])
         # PoseArray 本身不携带关键帧 ID；用同一时间戳发布 ID 数组，供 verifier
         # 精确加载 manifest 中对应的 keyframes/*.pcd，避免按位置猜测关键帧。
@@ -2290,6 +3241,7 @@ class BevplaceRelocalizationNode(Node):
         msg.header.stamp = stamp.to_msg()
         msg.poses = [pose_msg_from_transform(candidate.map_t_lidar) for candidate in selected]
         self.candidates_pub.publish(msg)
+        return seq
 
     def publish_map_to_odom_tf(self, map_t_odom: np.ndarray) -> None:
         msg = TransformStamped()
