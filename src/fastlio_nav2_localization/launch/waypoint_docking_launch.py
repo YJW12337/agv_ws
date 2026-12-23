@@ -421,9 +421,10 @@ def generate_launch_description():
                         "false = 只要 path_follower 在跟踪就启用（老行为）。",
         ),
         DeclareLaunchArgument(
-            "yellow_line_active_segments", default_value="1,2,3,4,5,6",
+            "yellow_line_active_segments", default_value="1,2,3,4",
             description="允许触发黄线排斥的直线段编号（从 1 开始，按行进顺序）。"
-                        "默认 1-6：第 7 段是最后那条回程直线，不触发。",
+                        "当前 5 段路线默认 1-4：第 5 段是回程最后一条直线，不触发。"
+                        "老的 7 段路线需要前 6 段时传 1,2,3,4,5,6。",
         ),
         DeclareLaunchArgument(
             "yellow_line_segment_margin_m", default_value="1.0",

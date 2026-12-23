@@ -151,6 +151,7 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
 
         // 车体自身结构（随车固定、雷达系里方位/仰角/距固定）不进降采样，避免进特征/地图。
         if (in_self_mask(pl_full[i].x, pl_full[i].y, pl_full[i].z)) continue;
+        if (above_max_point_z(pl_full[i].z)) continue;
 
         bool is_new = false;
         if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7) || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7) ||
@@ -210,7 +211,8 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
               || (abs(pl_full[i].y - pl_full[i-1].y) > 1e-7)
               || (abs(pl_full[i].z - pl_full[i-1].z) > 1e-7))
               && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind))
-              && !in_self_mask(pl_full[i].x, pl_full[i].y, pl_full[i].z))
+              && !in_self_mask(pl_full[i].x, pl_full[i].y, pl_full[i].z)
+              && !above_max_point_z(pl_full[i].z))
           {
             pl_surf.push_back(pl_full[i]);
           }
@@ -740,7 +742,8 @@ void Preprocess::mid360_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
     time_last[layer] = added_pt.curvature;
 
     if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind) &&
-        !in_self_mask(added_pt.x, added_pt.y, added_pt.z))
+        !in_self_mask(added_pt.x, added_pt.y, added_pt.z) &&
+        !above_max_point_z(added_pt.z))
     {
       pl_surf.push_back(std::move(added_pt));
     }
@@ -772,7 +775,8 @@ void Preprocess::default_handler(const sensor_msgs::msg::PointCloud2::UniquePtr 
     added_pt.intensity = pl_orig.points[i].intensity;
     added_pt.curvature = 0.;
 
-    if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind))
+    if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind) &&
+        !above_max_point_z(added_pt.z))
     {
       pl_surf.push_back(std::move(added_pt));
     }

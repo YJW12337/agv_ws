@@ -48,6 +48,11 @@
             self_mask_el_min_deg: -12.0
             self_mask_el_max_deg: 18.0
             self_mask_max_range: 0.35
+            # 2026-12-21：实时点云也裁掉 z > 3.0m 的天花板/高处点，和先验图
+            # red_yellow_removed_map_z3.pcd（z<=3m）保持一致，避免天花板点参与匹配
+            # 或被 map_incremental 加回 ikd-tree。雷达坐标系 z 朝上。
+            max_z_filter_enable: true
+            max_point_z: 3.0
 
         mapping:
             acc_cov: 0.1
@@ -107,3 +112,6 @@
             z_offset_m: 0.0
             # 117MB PCD，给足余量但仍防大图误加载。
             max_file_mb: 150.0
+            # 先验图加载后冻结 ikd-tree，不再把实时点（包括天花板/动态点）加回地图，
+            # 保持固定先验图的全局约束；若以后要跑出先验图范围的新区域，可改成 false。
+            freeze_map_after_load: true

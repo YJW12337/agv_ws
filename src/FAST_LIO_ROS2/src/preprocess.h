@@ -201,6 +201,15 @@ class Preprocess
   double self_mask_el_max_deg = 18.0;
   double self_mask_max_range = 0.35;     // 只删这个距离以内的点，远处真实环境保留
   bool in_self_mask(float x, float y, float z) const;
+  // 高度上限过滤（雷达系 z 朝上）：去掉先验图里已经裁掉的高处/天花板点，
+  // 避免实时天花板点白白参与匹配/被 map_incremental 加回 ikd-tree。
+  // 默认关闭，只有配置显式打开才生效（Livox 定位配置里为 true，max_point_z=3.0）。
+  bool max_z_filter_enable = false;
+  double max_point_z = 3.0;
+  bool above_max_point_z(float z) const
+  {
+    return max_z_filter_enable && static_cast<double>(z) > max_point_z;
+  }
   // ros::Publisher pub_full, pub_surf, pub_corn;
 
 private:

@@ -60,7 +60,7 @@ class RouteSegmentGate(Node):
         self.declare_parameter('global_frame', 'map')
         self.declare_parameter('robot_frame', 'base_link')
         self.declare_parameter('straight_only', True)
-        self.declare_parameter('active_segments', '1,2,3,4,5,6')
+        self.declare_parameter('active_segments', '1,2,3,4')
         self.declare_parameter('min_straight_len_m', 50.0)
         self.declare_parameter('path_tracking_topic', '/path_tracking/active')
         self.declare_parameter('publish_rate_hz', 10.0)

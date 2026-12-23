@@ -247,6 +247,12 @@ double prior_map_source_up_sign = 1.0;
 // （red_yellow_removed_map.pcd 有 770MB / 2400 万点，不适合直接喂 FAST-LIO）。
 double prior_map_max_file_mb = 300.0;
 bool   prior_map_applied = false;
+// 记录先验图是否“真的替换成功”（加载失败/点太少时 prior_map_applied 也会置 true 以停止重试，
+// 此时不能冻结 map_incremental，否则自建图会停止增长）。
+bool   prior_map_loaded = false;
+// 先验图灌入后是否冻结 ikd-tree（不再执行 map_incremental 把实时点加回先验图）。
+// 防止实时点云里的天花板/动态点重新长成自建图、削弱全局约束。
+bool   prior_map_freeze_map_after_load = false;
 std::shared_ptr<tf2_ros::Buffer> prior_map_tf_buffer;
 
 
@@ -439,8 +445,12 @@ bool try_apply_prior_map()
     geometry_msgs::msg::TransformStamped tf_msg;
     try
     {
+        // lookupTransform(target=map, source=odom) 返回 T_map_odom（odom 在 map 下的位姿），
+        // 下面再用它的逆做 odom<-map。之前参数写反成 (odom, map) 拿到的是 T_odom_map，
+        // 再求逆后把先验图放成了 T_map_odom，导致灌图后实时扫描附近没有有效平面
+        // （FAST-LIO 报 No Effective Points!）。
         tf_msg = prior_map_tf_buffer->lookupTransform(
-            prior_map_odom_frame, prior_map_map_frame, tf2::TimePointZero,
+            prior_map_map_frame, prior_map_odom_frame, tf2::TimePointZero,
             tf2::durationFromSec(0.2));
     }
     catch (const tf2::TransformException &)
@@ -558,6 +568,7 @@ bool try_apply_prior_map()
     // FOV 立方体复位：否则首帧 lasermap_fov_segment 会按旧中心删掉一大块先验地图。
     Localmap_Initialized = false;
     prior_map_applied = true;
+    prior_map_loaded = true;
 
     const double elapsed = omp_get_wtime() - t_begin;
     RCLCPP_INFO(rclcpp::get_logger("laser_mapping"),
@@ -1400,6 +1411,9 @@ public:
         this->declare_parameter<double>("preprocess.self_mask_el_min_deg", -12.0);
         this->declare_parameter<double>("preprocess.self_mask_el_max_deg", 18.0);
         this->declare_parameter<double>("preprocess.self_mask_max_range", 0.35);
+        // 高度上限过滤：雷达系 z 朝上，丢掉 z > max_point_z 的高处/天花板点。
+        this->declare_parameter<bool>("preprocess.max_z_filter_enable", false);
+        this->declare_parameter<double>("preprocess.max_point_z", 3.0);
         this->declare_parameter<int>("point_filter_num", 2);
         this->declare_parameter<bool>("feature_extract_enable", false);
         this->declare_parameter<bool>("scan_to_map_enable", true);
@@ -1447,6 +1461,7 @@ public:
         this->declare_parameter<string>("prior_map.source_up_axis", "y");
         this->declare_parameter<double>("prior_map.source_up_sign", 1.0);
         this->declare_parameter<double>("prior_map.max_file_mb", 300.0);
+        this->declare_parameter<bool>("prior_map.freeze_map_after_load", false);
         this->declare_parameter<int>("pcd_save.interval", -1);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
@@ -1486,6 +1501,8 @@ public:
         this->get_parameter_or<double>("preprocess.self_mask_el_min_deg", p_pre->self_mask_el_min_deg, -12.0);
         this->get_parameter_or<double>("preprocess.self_mask_el_max_deg", p_pre->self_mask_el_max_deg, 18.0);
         this->get_parameter_or<double>("preprocess.self_mask_max_range", p_pre->self_mask_max_range, 0.35);
+        this->get_parameter_or<bool>("preprocess.max_z_filter_enable", p_pre->max_z_filter_enable, false);
+        this->get_parameter_or<double>("preprocess.max_point_z", p_pre->max_point_z, 3.0);
         this->get_parameter_or<int>("point_filter_num", p_pre->point_filter_num, 2);
         this->get_parameter_or<bool>("feature_extract_enable", p_pre->feature_enabled, false);
         this->get_parameter_or<bool>("scan_to_map_enable", scan_to_map_enable_, true);
@@ -1548,6 +1565,7 @@ public:
         this->get_parameter_or<string>("prior_map.source_up_axis", prior_map_source_up_axis, "y");
         this->get_parameter_or<double>("prior_map.source_up_sign", prior_map_source_up_sign, 1.0);
         this->get_parameter_or<double>("prior_map.max_file_mb", prior_map_max_file_mb, 300.0);
+        this->get_parameter_or<bool>("prior_map.freeze_map_after_load", prior_map_freeze_map_after_load, false);
         if (prior_map_enable)
         {
             // TF 监听器：只在开启方案2 时创建，避免默认路径多一个订阅。
@@ -2120,7 +2138,14 @@ private:
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
-            map_incremental();
+            if (!(prior_map_freeze_map_after_load && prior_map_loaded))
+            {
+                map_incremental();
+            }
+            else
+            {
+                add_point_size = 0;
+            }
             t5 = omp_get_wtime();
             
             /******* Publish points *******/
