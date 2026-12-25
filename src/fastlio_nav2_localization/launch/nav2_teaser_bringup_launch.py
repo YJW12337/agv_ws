@@ -454,6 +454,8 @@ def generate_launch_description():
                     launch_arguments={
                         "rslidar_config": rslidar_config,
                         "fastlio_config": fastlio_config,
+                        "prior_mode": LaunchConfiguration("prior_mode", default="legacy"),
+                        "prior_session_dir": session_dir,
                         "start_rslidar": "true",
                         "rviz": "false",
                         "output": aux_output,

@@ -26,6 +26,7 @@
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int64_multi_array.hpp>
+#include <std_msgs/msg/int64.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
@@ -46,6 +47,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <stdexcept>
+
+#include "prior_attempt.hpp"
 
 namespace
 {
@@ -418,6 +422,28 @@ public:
   {
     declare_parameters();
     load_parameters();
+    prior_mode_ = declare_parameter<std::string>("prior_mode", "legacy");
+    if (prior_mode_ != "legacy") {
+      if ((prior_mode_ != "synced" && prior_mode_ != "fixed") ||
+        !publish_map_to_odom_ || publish_localization_seed_ ||
+        !use_candidate_keyframe_target_ || !publish_planar_map_to_odom_)
+      {
+        throw std::invalid_argument("prior_mode needs a planar BEVPlace keyframe verifier publishing map->odom");
+      }
+      anchor_pub_ = create_publisher<geometry_msgs::msg::TransformStamped>(
+        "/fastlio_nav2/prior_anchor", rclcpp::QoS(1).reliable().transient_local());
+      // The default group may be inside small_gicp when the client cancels.
+      cancel_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions options;
+      options.callback_group = cancel_group_;
+      cancel_sub_ = create_subscription<std_msgs::msg::Int64>(
+        "/fastlio_nav2/prior_cancel", 10,
+        [this](const std_msgs::msg::Int64::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(anchor_mutex_);
+          cancelled_through_.store(std::max(cancelled_through_.load(), msg->data));
+        }, options);
+      RCLCPP_INFO(get_logger(), "prior_mode=%s, publishing accepted anchors", prior_mode_.c_str());
+    }
     if (publish_map_to_odom_) {
       tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
     }
@@ -1173,6 +1199,8 @@ private:
     const Eigen::Affine3f map_t_base = transform_from_pose(msg->pose.pose);
     const Eigen::Affine3f odom_t_base = transform_from_tf(odom_to_base);
     const Eigen::Affine3f raw_map_t_odom = map_t_base * odom_t_base.inverse();
+    if (!raw_map_t_odom.matrix().allFinite()) return;
+    std::lock_guard<std::mutex> lock(anchor_mutex_);
     latest_map_t_odom_ = publish_planar_map_to_odom_ ?
       planarize_map_to_odom(raw_map_t_odom) : raw_map_t_odom;
     latest_map_odom_stamp_ = now();
@@ -1180,6 +1208,7 @@ private:
     has_localization_ = true;
     // 手动初值重新锚定：之前的黄线横向 offset 作废，用新的准确位姿。
     reset_yellow_lat_offset();
+    publish_prior_anchor();
     // 手动初值是人为重新锚定，直接生效：让发布线程下一拍 snap，不做平滑缓动。
     smooth_map_t_odom_initialized_.store(false, std::memory_order_release);
     // 重新锚定后清空一致性历史，避免旧位置的缓存污染后续判定。
@@ -1210,6 +1239,10 @@ private:
     geometry_msgs::msg::PoseArray::SharedPtr pending;
     {
       std::lock_guard<std::mutex> lock(candidate_metadata_mutex_);
+      if (anchor_pub_ && !latest_attempt_.read(msg->data)) {
+        publish_status("bevplace_verifier reject invalid_prior_metadata");
+        return;
+      }
       latest_candidate_ids_stamp_ns_ = msg->data.front();
       latest_candidate_ids_.clear();
       latest_candidate_ids_.reserve(msg->data.size() - 1);
@@ -1219,7 +1252,7 @@ private:
       // 老验证器（不认识哨兵）也只是把它当无关负数忽略，ID 仍然按 rank 对齐。
       latest_candidate_ids_seq_ = 0;
       latest_candidate_ids_yaw_only_ = false;
-      for (std::size_t i = 1; i < msg->data.size(); ++i) {
+      for (std::size_t i = anchor_pub_ ? 5U : 1U; i < msg->data.size(); ++i) {
         if (msg->data[i] < 0) {
           // 两个哨兵按量级区分：序号是 -(seq+1)（个位数~千位数），yaw_only 是
           // -1_000_000_001（客户端 running_correction_mode == yaw_only 时带）。
@@ -1253,6 +1286,7 @@ private:
     std::uint64_t attempt_seq = 0;
     // 本次尝试是否只准落地旋转（客户端 running_correction_mode == yaw_only 且这是
     // 行进中纠偏）。不改变任何门控，只改变「采纳后怎么落到 map->odom」。
+    prior_localization::Attempt attempt_info;
     bool attempt_yaw_only = false;
     if (use_candidate_keyframe_target_) {
       const auto stamp_ns = rclcpp::Time(msg->header.stamp).nanoseconds();
@@ -1264,6 +1298,7 @@ private:
         return;
       }
       candidate_ids = latest_candidate_ids_;
+      attempt_info = latest_attempt_;
       attempt_seq = latest_candidate_ids_seq_;
       attempt_yaw_only = latest_candidate_ids_yaw_only_;
     } else {
@@ -1273,6 +1308,28 @@ private:
     }
     const std::string seq_tag = attempt_seq > 0 ?
       (" attempt_seq=" + std::to_string(attempt_seq)) : std::string();
+    const auto cancelled = [&]() {
+      if (!anchor_pub_) return false;
+      if (attempt_info.expired(now().nanoseconds(), cancelled_through_.load())) {
+        publish_status("bevplace_verifier reject expired_or_cancelled" + seq_tag);
+        return true;
+      }
+      return false;
+    };
+    if (cancelled()) return;
+    if (!attempt_info.allowed(prior_mode_ == "fixed", has_localization_.load())) {
+      publish_status("bevplace_verifier reject fixed_prior_locked" + seq_tag);
+      return;
+    }
+
+    if (attempt_info.manual_session && attempt_info.manual_session != last_manual_session_) {
+      // A new click at the same stop must not reuse an already frozen median.
+      last_manual_session_ = attempt_info.manual_session;
+      reset_aggregate_window();
+      consistency_history_.clear();
+      large_jump_samples_.clear();
+      has_consistency_odom_ref_ = false;
+    }
 
     Cloud::Ptr source;
     rclcpp::Time source_stamp;
@@ -1349,6 +1406,7 @@ private:
         attempt, jump_xy_m, jump_yaw_deg, attempt_yaw_only);
       // 大平移品质门的多票一致放行（2026-11-30）：位姿有固定偏移时，跳变大但多次
       // 独立匹配彼此一致的结果不该被品质门永久挡住。
+      if (cancelled()) return;
       try_large_jump_consensus(attempt, candidate_stamp, reasons);
       if (!reasons.empty()) {
         reject_logs.push_back(
@@ -1631,6 +1689,7 @@ private:
         ("prev=" + format_double(yaw_prev_dyaw_deg) + "deg") : "single");
     }
 
+    if (cancelled()) return;
     // 结果中位数聚合（只改「取哪个值」，不动任何门限）。
     // 逐次采纳单样本时，「最终发出去的值」取决于这次凑巧过了几次门、最后过的是哪个，
     // 实测同一停靠点两次运行分别落在 +0.23° 和 +2.12°。这里换成：同一次停留内把前
@@ -1765,9 +1824,16 @@ private:
 
     // 发布值是本次停留内已过门结果的中位（窗口在上面的聚合块里已累积并冻结）。
     // yaw_only 走单样本（上面没往窗口里放样本，取中位只会把旧窗口的平移拿回来）。
-    latest_map_t_odom_ =
+    const auto accepted_anchor =
       (!yaw_only_applied && enable_result_median_filter_ && result_median_window_ > 1) ?
       aggregate_median_pose(best.map_t_odom) : best.map_t_odom;
+    if (!accepted_anchor.matrix().allFinite()) {
+      publish_status("bevplace_verifier reject invalid_anchor" + seq_tag);
+      return;
+    }
+    std::unique_lock<std::mutex> anchor_lock(anchor_mutex_);
+    if (cancelled()) return;
+    latest_map_t_odom_ = accepted_anchor;
     latest_map_odom_stamp_ = candidate_stamp;
     last_accept_time_ = now();
     has_localization_ = true;
@@ -1776,6 +1842,8 @@ private:
     if (!yaw_only_applied) {
       reset_yellow_lat_offset();
     }
+    publish_prior_anchor();
+    anchor_lock.unlock();
     // 记下本次采纳时的 odom 位置，作为「一致性窗口是否还是同一次停留」的参照。
     last_consistency_odom_xy_ = odom_t_lidar.translation().head<2>();
     has_consistency_odom_ref_ = true;
@@ -2503,8 +2571,18 @@ private:
     yellow_lat_active_prev_ = false;
   }
 
+  // Only commit paths call this under anchor_mutex_. Neither TF smoothing
+  // nor controller-specific yellow-line offsets can enter scan matching.
+  void publish_prior_anchor()
+  {
+    if (anchor_pub_) {
+      anchor_pub_->publish(transform_to_msg(latest_map_t_odom_, map_frame_, odom_frame_, now()));
+    }
+  }
+
   void publish_latest_map_to_odom()
   {
+    std::lock_guard<std::mutex> lock(anchor_mutex_);
     if (!publish_map_to_odom_ || local_tracking_took_over_.load(std::memory_order_acquire) ||
       !has_localization_ || !tf_broadcaster_)
     {
@@ -2944,6 +3022,14 @@ private:
   bool latest_candidate_ids_yaw_only_{false};
   geometry_msgs::msg::PoseArray::SharedPtr pending_candidates_;
   std::int64_t pending_candidates_started_ns_{0};
+  std::string prior_mode_;
+  std::mutex anchor_mutex_;
+  rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr anchor_pub_;
+  rclcpp::CallbackGroup::SharedPtr cancel_group_;
+  rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr cancel_sub_;
+  std::atomic<std::int64_t> cancelled_through_{0};
+  prior_localization::Attempt latest_attempt_;
+  std::int64_t last_manual_session_{0};
   std::atomic<bool> has_localization_{false};
   Eigen::Affine3f latest_map_t_odom_{Eigen::Affine3f::Identity()};
   rclcpp::Time latest_map_odom_stamp_{0, 0, RCL_ROS_TIME};
@@ -2989,7 +3075,10 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<BevplaceRegistrationVerifierNode>());
+  auto node = std::make_shared<BevplaceRegistrationVerifierNode>();
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+  executor.add_node(node);
+  executor.spin();
   rclcpp::shutdown();
   return 0;
 }

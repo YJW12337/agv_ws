@@ -32,6 +32,7 @@ def generate_launch_description():
     source_axes_order = LaunchConfiguration("source_axes_order")
     source_axes_signs = LaunchConfiguration("source_axes_signs")
     session_dir = LaunchConfiguration("session_dir")
+    prior_mode = LaunchConfiguration("prior_mode", default="legacy")
     map_yaml = LaunchConfiguration("map")
     nav2_params_file = LaunchConfiguration("nav2_params_file")
     lattice_filepath = LaunchConfiguration("lattice_filepath")
@@ -277,6 +278,7 @@ def generate_launch_description():
                 "pointcloud_topic": pointcloud_topic,
                 "rslidar_config": rslidar_config,
                 "fastlio_config": fastlio_config,
+                "prior_mode": prior_mode,
                 "robot_launch": robot_launch,
                 "fastlio_launch": fastlio_launch,
                 "odom_bridge_config": odom_bridge_config,
@@ -316,6 +318,7 @@ def generate_launch_description():
                     "pointcloud_topic": pointcloud_topic,
                     "publish_map_to_odom": False,
                     "allow_unverified_publish": False,
+                    "prior_mode": prior_mode,
                     "auto_retry_until_localized": True,
                     # 只初始定位：accept 后立即设 localization_finished 并休眠（enable_hibernate_after_localized
                     # 默认 true），不再按运动触发持续重定位。找不到时会按静止重试周期持续重试直到成功。
@@ -336,6 +339,7 @@ def generate_launch_description():
                 config,
                 {
                     "session_dir": session_dir,
+                    "prior_mode": prior_mode,
                     "registration_backend": "small_gicp",
                     # 方案一 (start_local_tracking=false)：verifier 直接发布 map->odom。
                     # 方案二 (start_local_tracking=true)：verifier 只发种子给 TEASER，map->odom 由 TEASER 发布。

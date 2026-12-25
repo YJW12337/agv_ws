@@ -39,6 +39,7 @@
 #include <thread>
 #include <fstream>
 #include <filesystem>
+#include <stdexcept>
 #include <csignal>
 #include <chrono>
 #include <iomanip>
@@ -74,6 +75,7 @@
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include "preprocess.h"
+#include "prior_alignment.hpp"
 #include <ikd-Tree/ikd_Tree.h>
 
 #define INIT_TIME           (0.1)
@@ -201,27 +203,20 @@ geometry_msgs::msg::Quaternion geoQuat;
 geometry_msgs::msg::PoseStamped msg_body_pose;
 
 // ============================================================================
-// 方案2：匹配先验地图（默认关闭）
+// 匹配先验地图（由导航 launch 或 YAML 配置）
 //
 // 现状：scan_to_map_enable=true 时本节点在启动时用**第一帧自己的点**建一棵空
 // ikd-tree，之后只拿自己的建图结果做匹配。于是「扫描 vs 自己刚建的地图」是自洽的，
 // 里程计的漂移在 FAST-LIO 内部完全不可观测（它永远觉得自己没漂）。
 //
-// 打开这个模式后，等 map->odom 可用（BEVPlace 首帧定位 / 停靠纠偏定稿之后），
-// 把建图 session 存下来的先验地图 PCD 变换到 **odom 系**后一次性灌进 ikd-tree：
-//     odom ← prior_map_in_map × (odom ← map)
-// 此后每一帧扫描都是拿先验地图做匹配，odom 因此被钉在地图上、不再自由漂移。
-//
-// 为什么用 map->odom 而不是写死外参：本节点世界系是 odom（TF 链 odom→base→…），
-// 而 PCD 在 map 系；两者的桥就是 map->odom 这个实时 TF。所以不需要手填初始位姿，
-// 也不需要改 TF 架构。
-//
-// 为什么默认关闭：这把「定位」和「可能出错的初始 map->odom」耦合起来了。现在
-// map->odom 错了只会让地图层歪一点，后面还能纠回来；一旦 odom 被钉在先验地图上，
-// 错误的初始位姿会把里程计一起拖走，且更难恢复。另外先验地图灌进来之后
-// ikd-tree 的内存/CPU 占用会明显上升（Jetson 上曾因内存不足杀过雷达驱动）。
-// 必须先小车实测确认收敛再考虑默认开。
+// legacy 首次获得 map->odom 时把 PCD 变换到 odom 系，保留原建图和导航入口的行为。
+// synced / fixed 由 verifier 决定允许哪些更新。首个锚点就绪后，先验树固定在 map 系，
+// 每帧用同一份锚点把查询点变到 map 系，把平面法向转回 odom 系，不改滤波器状态。
 // ============================================================================
+std::string prior_mode = "legacy";
+fast_lio::PriorAlignment prior_alignment;
+geometry_msgs::msg::TransformStamped accepted_anchor;
+bool have_anchor = false;
 bool   prior_map_enable = false;
 std::string prior_map_pcd_path = "";
 std::string prior_map_map_frame = "map";
@@ -409,7 +404,8 @@ bool try_apply_prior_map()
         prior_map_applied = true;
         return false;
     }
-    if (!prior_map_tf_buffer) return false;
+    if (prior_mode != "legacy" && !have_anchor) return false;
+    if (prior_mode == "legacy" && !prior_map_tf_buffer) return false;
 
     // 体积闸门：Jetson 内存紧张（曾因内存不足把 rslidar 驱动 OOM 掉），
     // 770MB / 2400 万点的 red_yellow_removed_map.pcd 直接读进来会顶不住。
@@ -443,19 +439,26 @@ bool try_apply_prior_map()
 
     // 等 map->odom：BEVPlace 首帧定位（或停靠纠偏定稿）之后才有。
     geometry_msgs::msg::TransformStamped tf_msg;
-    try
+    if (prior_mode != "legacy")
     {
-        // lookupTransform(target=map, source=odom) 返回 T_map_odom（odom 在 map 下的位姿），
-        // 下面再用它的逆做 odom<-map。之前参数写反成 (odom, map) 拿到的是 T_odom_map，
-        // 再求逆后把先验图放成了 T_map_odom，导致灌图后实时扫描附近没有有效平面
-        // （FAST-LIO 报 No Effective Points!）。
-        tf_msg = prior_map_tf_buffer->lookupTransform(
-            prior_map_map_frame, prior_map_odom_frame, tf2::TimePointZero,
-            tf2::durationFromSec(0.2));
+        tf_msg = accepted_anchor;
     }
-    catch (const tf2::TransformException &)
+    else
     {
-        return false;
+        try
+        {
+            // lookupTransform(target=map, source=odom) 返回 T_map_odom（odom 在 map 下的位姿），
+            // 下面再用它的逆做 odom<-map。之前参数写反成 (odom, map) 拿到的是 T_odom_map，
+            // 再求逆后把先验图放成了 T_map_odom，导致灌图后实时扫描附近没有有效平面
+            // （FAST-LIO 报 No Effective Points!）。
+            tf_msg = prior_map_tf_buffer->lookupTransform(
+                prior_map_map_frame, prior_map_odom_frame, tf2::TimePointZero,
+                tf2::durationFromSec(0.2));
+        }
+        catch (const tf2::TransformException &)
+        {
+            return false;
+        }
     }
 
     const double t_begin = omp_get_wtime();
@@ -481,6 +484,8 @@ bool try_apply_prior_map()
     const Eigen::Vector3d center(state_point.pos(0), state_point.pos(1), state_point.pos(2));
     const double leaf = prior_map_leaf_size > 0.05 ? prior_map_leaf_size : 0.4;
     const double radius2 = prior_map_max_radius_m * prior_map_max_radius_m;
+    const bool map_tree = prior_mode != "legacy";
+    const Eigen::Vector3d map_center = prior_alignment.mapPoint(center);
 
     // 体素降采样（手写，避免再依赖 PCL 的另一种点型）：key = 整数体素坐标。
     struct VoxelKey
@@ -527,18 +532,22 @@ bool try_apply_prior_map()
         // z_offset_m：地图系地面与 odom 系地面的高度差补偿（odom 重力对齐，z 朝上，
         // 所以只在 odom 的 z 上加）。本 session 地面在 map z≈-1.77，实时点云地面在
         // odom z≈-0.3~-0.5，不补的话首帧要等点到面残差把 ~1.3m 的 z 差收敛掉。
-        Eigen::Vector3d p_odom = R_odom_map * p_map + t_odom_map;
-        p_odom.z() += prior_map_z_offset_m;
-        if ((p_odom - center).squaredNorm() > radius2)
+        Eigen::Vector3d point = p_map;
+        if (!map_tree)
+        {
+            point = R_odom_map * p_map + t_odom_map;
+            point.z() += prior_map_z_offset_m;
+        }
+        if ((point - (map_tree ? map_center : center)).squaredNorm() > radius2)
         {
             ++skipped_far;
             continue;
         }
         const VoxelKey key{
-            static_cast<int>(std::floor(p_odom.x() / leaf)),
-            static_cast<int>(std::floor(p_odom.y() / leaf)),
-            static_cast<int>(std::floor(p_odom.z() / leaf))};
-        voxels.emplace(key, p_odom);
+            static_cast<int>(std::floor(point.x() / leaf)),
+            static_cast<int>(std::floor(point.y() / leaf)),
+            static_cast<int>(std::floor(point.z() / leaf))};
+        voxels.emplace(key, point);
     }
     if (voxels.size() < 1000)
     {
@@ -572,7 +581,7 @@ bool try_apply_prior_map()
 
     const double elapsed = omp_get_wtime() - t_begin;
     RCLCPP_INFO(rclcpp::get_logger("laser_mapping"),
-        "方案2 已启用：先验地图 %.0fm 半径内 %zu 点（PCD %zu，NaN %zu，超范围 %zu，"
+        "先验匹配已启用：先验地图 %.0fm 半径内 %zu 点（PCD %zu，NaN %zu，超范围 %zu，"
         "leaf=%.2fm，z_offset=%.2fm），map->odom=xy(%.3f,%.3f) yaw=%.2fdeg，"
         "建树耗时 %.2fs，ikdtree=%d 点",
         prior_map_max_radius_m, prior_points.size(), raw->size(), skipped_nan, skipped_far,
@@ -1253,10 +1262,11 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
 {
     double match_start = omp_get_wtime();
-    laserCloudOri->clear(); 
-    corr_normvect->clear(); 
+    laserCloudOri->resize(feats_down_size);
+    corr_normvect->resize(feats_down_size);
     total_residual = 0.0; 
 
+    const bool map_tree = prior_map_loaded && prior_mode != "legacy";
     /** closest surface search and residual computation **/
     #ifdef MP_EN
         omp_set_num_threads(MP_PROC_NUM);
@@ -1270,6 +1280,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         /* transform to world frame */
         V3D p_body(point_body.x, point_body.y, point_body.z);
         V3D p_global(s.rot * (s.offset_R_L_I*p_body + s.offset_T_L_I) + s.pos);
+        if (map_tree) p_global = prior_alignment.mapPoint(p_global);
         point_world.x = p_global(0);
         point_world.y = p_global(1);
         point_world.z = p_global(2);
@@ -1298,9 +1309,13 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             if (s > 0.9)
             {
                 point_selected_surf[i] = true;
-                normvec->points[i].x = pabcd(0);
-                normvec->points[i].y = pabcd(1);
-                normvec->points[i].z = pabcd(2);
+                // The signed distance is measured in the tree frame. Feed the
+                // existing position, attitude and extrinsic Jacobians in odom.
+                V3D normal(pabcd(0), pabcd(1), pabcd(2));
+                if (map_tree) normal = prior_alignment.odomNormal(normal);
+                normvec->points[i].x = normal.x();
+                normvec->points[i].y = normal.y();
+                normvec->points[i].z = normal.z();
                 normvec->points[i].intensity = pd2;
                 res_last[i] = abs(pd2);
             }
@@ -1446,6 +1461,7 @@ public:
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
         // 方案2：匹配先验地图（默认关闭，见 try_apply_prior_map 的说明）。
+        this->declare_parameter<string>("prior_map.mode", "legacy");
         this->declare_parameter<bool>("prior_map.enable", false);
         this->declare_parameter<string>("prior_map.pcd_path", "");
         this->declare_parameter<string>("prior_map.map_frame", "map");
@@ -1566,13 +1582,29 @@ public:
         this->get_parameter_or<double>("prior_map.source_up_sign", prior_map_source_up_sign, 1.0);
         this->get_parameter_or<double>("prior_map.max_file_mb", prior_map_max_file_mb, 300.0);
         this->get_parameter_or<bool>("prior_map.freeze_map_after_load", prior_map_freeze_map_after_load, false);
-        if (prior_map_enable)
+        prior_mode = this->get_parameter("prior_map.mode").as_string();
+        if (prior_mode != "legacy" && prior_mode != "synced" && prior_mode != "fixed")
+            throw std::invalid_argument("prior_map.mode must be legacy, synced or fixed");
+        if (prior_mode != "legacy" && (!prior_map_enable || !prior_map_freeze_map_after_load))
+            throw std::invalid_argument("map-frame prior requires prior_map.enable and freeze_map_after_load");
+        if (prior_mode != "legacy")
         {
-            // TF 监听器：只在开启方案2 时创建，避免默认路径多一个订阅。
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(prior_map_pcd_path, ec);
+            if (ec || bytes == 0 || (prior_map_max_file_mb > 0.0 &&
+                bytes > prior_map_max_file_mb * 1024.0 * 1024.0))
+                throw std::runtime_error("Missing, empty or oversized prior_map.pcd_path: " + prior_map_pcd_path);
+        }
+        if (prior_map_enable && prior_mode == "legacy")
+        {
             prior_map_tf_buffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
             prior_map_tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*prior_map_tf_buffer);
+        }
+        if (prior_map_enable)
+        {
+            RCLCPP_INFO(this->get_logger(), "prior_map.mode=%s", prior_mode.c_str());
             RCLCPP_INFO(this->get_logger(),
-                "方案2 已配置：先验地图=%s frame=%s->%s leaf=%.2fm radius=%.0fm delay=%.0fs "
+                "先验匹配已配置：先验地图=%s frame=%s->%s leaf=%.2fm radius=%.0fm delay=%.0fs "
                 "z_offset=%.2fm max_file=%.0fMB",
                 prior_map_pcd_path.c_str(), prior_map_map_frame.c_str(),
                 prior_map_odom_frame.c_str(), prior_map_leaf_size,
@@ -1639,6 +1671,35 @@ public:
         imu_callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         timer_callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         map_timer_callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+
+        // Serialize anchor changes with the whole scan, including all IEKF
+        // iterations and OpenMP workers. Never modify the filter state here.
+        if (prior_mode != "legacy")
+        {
+            rclcpp::SubscriptionOptions options;
+            options.callback_group = timer_callback_group_;
+            using Anchor = geometry_msgs::msg::TransformStamped;
+            anchor_sub_ = create_subscription<Anchor>(
+                "/fastlio_nav2/prior_anchor", rclcpp::QoS(1).reliable().transient_local(),
+                [this](const Anchor::SharedPtr msg) {
+                    const auto & q = msg->transform.rotation;
+                    const auto & t = msg->transform.translation;
+                    if (msg->header.frame_id != prior_map_map_frame ||
+                        msg->child_frame_id != prior_map_odom_frame ||
+                        (have_anchor && rclcpp::Time(msg->header.stamp) <= rclcpp::Time(accepted_anchor.header.stamp)) ||
+                        !prior_alignment.assign(Eigen::Quaterniond(q.w, q.x, q.y, q.z),
+                            V3D(t.x, t.y, t.z), prior_map_z_offset_m))
+                    {
+                        RCLCPP_WARN(get_logger(), "Ignored invalid or stale prior_anchor");
+                        return;
+                    }
+                    accepted_anchor = *msg;
+                    have_anchor = true;
+                    RCLCPP_INFO(get_logger(), "prior_anchor mode=%s xy=(%.4f,%.4f) yaw=%.5f deg",
+                        prior_mode.c_str(), t.x, t.y,
+                        std::atan2(prior_alignment.rotation(1,0), prior_alignment.rotation(0,0)) * 180.0 / M_PI);
+                }, options);
+        }
 
         rclcpp::SubscriptionOptions lidar_sub_options;
         lidar_sub_options.callback_group = lidar_callback_group_;
@@ -2031,14 +2092,15 @@ private:
 
             flg_EKF_inited = (Measures.lidar_beg_time - first_lidar_time) < INIT_TIME ? \
                             false : true;
-            /*** 方案2：到点后用先验地图替换自建 ikd-tree（默认关闭） ***/
+            /*** 首次定位后用先验地图替换自建 ikd-tree ***/
             if (prior_map_enable && !prior_map_applied &&
                 (Measures.lidar_beg_time - first_lidar_time) >= prior_map_anchor_delay_sec)
             {
                 try_apply_prior_map();
             }
             /*** Segment the map in lidar FOV ***/
-            lasermap_fov_segment();
+            // FOV boxes are in odom. Never prune an immutable map-frame tree.
+            if (!prior_map_loaded || prior_mode == "legacy") lasermap_fov_segment();
 
             /*** downsample the feature points in a scan ***/
             downSizeFilterSurf.setInputCloud(feats_undistort);
@@ -2239,8 +2301,9 @@ private:
     rclcpp::CallbackGroup::SharedPtr map_timer_callback_group_;
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-    // 方案2 用：读 map->odom。只在 prior_map.enable=true 时创建。
+    // legacy 查询 TF；synced / fixed 订阅 verifier 采纳的变换。
     std::shared_ptr<tf2_ros::TransformListener> prior_map_tf_listener_;
+    rclcpp::Subscription<geometry_msgs::msg::TransformStamped>::SharedPtr anchor_sub_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;

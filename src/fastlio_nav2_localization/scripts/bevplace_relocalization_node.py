@@ -28,11 +28,12 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Header, Int64MultiArray, String
+from std_msgs.msg import Header, Int64, Int64MultiArray, String
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
 from RANSAC import rigidRansac
@@ -383,6 +384,9 @@ def rigid_2d_from_pairs(source_xy: np.ndarray, target_xy: np.ndarray) -> Optiona
 class BevplaceRelocalizationNode(Node):
     def __init__(self) -> None:
         super().__init__("bevplace_relocalization_node")
+        self.prior_mode = self.declare_parameter("prior_mode", "legacy").value
+        if self.prior_mode not in ("legacy", "synced", "fixed"):
+            raise ValueError("prior_mode must be legacy, synced or fixed")
         self.declare_parameters(
             "",
             [
@@ -712,6 +716,12 @@ class BevplaceRelocalizationNode(Node):
         self.motion_stop_confirm_frames = int(
             self.get_parameter("motion_stop_confirm_frames").value
         )
+        # Keep ros2 param get consistent with the running policy.
+        if self.prior_mode == "fixed":
+            self.set_parameters([
+                Parameter("enable_docking_correction", value=False),
+                Parameter("enable_running_correction", value=False),
+            ])
         # ---- 停靠点纠偏 ----
         self.enable_docking_correction = bool(
             self.get_parameter("enable_docking_correction").value
@@ -1013,9 +1023,15 @@ class BevplaceRelocalizationNode(Node):
         # 停靠纠偏的触发订阅。单独一个回调组：本节点一次尝试（torch + RANSAC + 等
         # verifier）能占住默认互斥组十几秒，和 timer 同组的话「到站」这条边沿信号要排队到
         # 下一次尝试结束才被处理，纠偏就白等一轮。休眠时这个订阅也必须活着（只休眠点云订阅）。
+        self.prior_cancel_pub = None
+        if self.prior_mode != "legacy":
+            self.prior_cancel_pub = self.create_publisher(Int64, "/fastlio_nav2/prior_cancel", 10)
+        self.get_logger().info(
+            f"prior_mode={self.prior_mode} running={self.enable_running_correction} "
+            f"docking={self.enable_docking_correction}")
         self.trigger_cb_group = MutuallyExclusiveCallbackGroup()
         self.docking_correction_sub = None
-        if self.enable_docking_correction:
+        if self.enable_docking_correction or self.prior_mode == "fixed":
             self.docking_correction_sub = self.create_subscription(
                 String,
                 self.docking_correction_status_topic,
@@ -1255,6 +1271,10 @@ class BevplaceRelocalizationNode(Node):
         text = msg.data
         for keyword in self.docking_correction_trigger_keywords:
             if keyword and keyword in text:
+                if self.prior_mode == "fixed":
+                    # Complete the separate waypoint_docking process's wait immediately.
+                    self.publish_status("docking_correction skip prior_mode=fixed")
+                    return
                 self.start_docking_correction(text, keyword)
                 return
 
@@ -1376,6 +1396,7 @@ class BevplaceRelocalizationNode(Node):
         if self.correction_active:
             # 手动再次点击（或用新圆心重试）：直接结束上一轮，按新圆心重开。
             self._end_correction("preempted_by_manual_pose_search")
+        self._cancel_prior_attempts()
         self.manual_search_center_map_t_lidar = map_t_lidar.copy()
         self.correction_active = True
         self.correction_mode = "manual"
@@ -1605,10 +1626,16 @@ class BevplaceRelocalizationNode(Node):
         if self.wall_now_sec() >= self.correction_deadline_wall_sec:
             self._end_correction("timeout")
 
+    def _cancel_prior_attempts(self) -> None:
+        # A verifier can still be in registration after this client has given up.
+        if self.prior_cancel_pub is not None:
+            self.prior_cancel_pub.publish(Int64(data=self.get_clock().now().nanoseconds))
+
     def _end_correction(self, reason: str) -> None:
         """结束一次纠偏（停靠或行进中）；除 accepted 外都不动 map->odom（由 verifier 决定）。"""
         if not self.correction_active:
             return
+        self._cancel_prior_attempts()
         label = self._corr_label()
         max_attempts = self._corr_max_attempts()
         self.correction_active = False
@@ -2933,6 +2960,7 @@ class BevplaceRelocalizationNode(Node):
             wait_sec = (self.get_clock().now().nanoseconds - self.verifier_wait_started_ns) / 1e9
             if wait_sec < self.verifier_result_timeout_sec:
                 return
+            self._cancel_prior_attempts()
             if self.awaiting_verdict_seq:
                 self._finalize_match_row(
                     self.awaiting_verdict_seq,
@@ -3042,7 +3070,9 @@ class BevplaceRelocalizationNode(Node):
         attempt_label = self._corr_label() if self.correction_active else "auto_retry"
         # 在 attempt 起点锁存模式：检索期间即使停靠纠偏抢占了 running，
         # 这一轮的候选也仍然按 running 标记，不能被停靠纠偏认领。
+        attempt_started_ns = self.get_clock().now().nanoseconds
         attempt_mode = self.correction_mode if self.correction_active else "auto_retry"
+        attempt_deadline_ns = int(self.correction_deadline_wall_sec * 1e9)
         # 锁存本轮纠偏序号：检索/推理要几秒，期间如果用户又点了一次 /initialpose
         # （或停靠纠偏抢占了 running），这一轮的圆心/模式已经作废，结果必须丢弃。
         attempt_correction_count = self.correction_count if self.correction_active else -1
@@ -3157,7 +3187,8 @@ class BevplaceRelocalizationNode(Node):
                 math.degrees(yaw_from_transform(anchor_before)), 3
             )
         self.publish_source_cloud(registration_points, stamp)
-        seq = self.publish_candidates(candidates, stamp, attempt_mode)
+        seq = self.publish_candidates(
+            candidates, stamp, attempt_mode, attempt_started_ns, attempt_deadline_ns)
         match_row["attempt_seq"] = int(seq)
         with self.match_log_lock:
             self._pending_match_rows[int(seq)] = {
@@ -3205,7 +3236,9 @@ class BevplaceRelocalizationNode(Node):
         )
 
     def publish_candidates(
-        self, candidates: Sequence[CandidateResult], stamp: Time, attempt_mode: str) -> int:
+        self, candidates: Sequence[CandidateResult], stamp: Time, attempt_mode: str,
+        attempt_started_ns: int, attempt_deadline_ns: int,
+    ) -> int:
         selected = list(candidates[: self.top_k_candidates])
         # PoseArray 本身不携带关键帧 ID；用同一时间戳发布 ID 数组，供 verifier
         # 精确加载 manifest 中对应的 keyframes/*.pcd，避免按位置猜测关键帧。
@@ -3228,9 +3261,18 @@ class BevplaceRelocalizationNode(Node):
             attempt_mode == "running"
             and self.running_correction_mode == "yaw_only"
         )
+        # See prior_attempt.hpp. Use ROS time on both ends, including bag replay.
+        metadata = []
+        if self.prior_mode != "legacy":
+            deadline = self.get_clock().now().nanoseconds + int(self.verifier_result_timeout_sec * 1e9)
+            if attempt_mode != "auto_retry":
+                deadline = min(deadline, attempt_deadline_ns)
+            # One /initialpose has one deadline across all of its retries.
+            manual_session = attempt_deadline_ns if attempt_mode == "manual" else 0
+            metadata = [-1_000_000_002, attempt_started_ns, deadline, manual_session]
         ids_msg = Int64MultiArray()
         ids_msg.data = (
-            [int(stamp.nanoseconds), -(seq + 1)]
+            [int(stamp.nanoseconds)] + metadata + [-(seq + 1)]
             + ([self._YAW_ONLY_SENTINEL] if yaw_only else [])
             + [int(candidate.entry.keyframe_id) for candidate in selected]
         )

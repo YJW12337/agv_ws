@@ -1,10 +1,10 @@
 """BEVPlace 初始定位一次 + FAST-LIO 里程计持续定位 + Nav2 导航。
 
 定位链路：
-  1. 开机静止时 BEVPlace 全局检索 → small_gicp verifier → 发布一次 map->odom；
-  2. 之后不再做全局/局部重定位，odom->base_link 完全由 FAST-LIO 提供
-     （fastlio_odom_to_base_node 订阅 /Odometry，转轴/外参后发布 TF 与 /fastlio_nav2/odom）；
-  3. map->odom 由 verifier 线程以 20Hz 持续重发固定值，保证 TF 链不断。
+  1. BEVPlace 全局检索 + small_gicp 验证，verifier 持续发布 map->odom。
+  2. FAST-LIO 提供里程计，fastlio_odom_to_base_node 负责 odom->base_link。
+  3. MID-360S 默认 synced，验证通过的纠偏也更新先验匹配变换。
+     fixed 关闭行进和停靠自动纠偏，保留人工重定位。RSAIRY 默认 legacy。
 
 与 nav2_bevplace_initial_only_launch.py 的区别只是默认值：
   FAST-LIO 用 rsairy_navigation_fastlio_odom.yaml（scan_to_map_enable=true，才会发 /Odometry），
@@ -39,10 +39,22 @@ from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
     SetEnvironmentVariable,
+    OpaqueFunction,
+    SetLaunchConfiguration,
 )
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+
+
+def resolve_prior_mode(context):
+    mode = LaunchConfiguration("prior_mode").perform(context)
+    livox = os.path.basename(LaunchConfiguration("fastlio_launch").perform(context)) == "mid360_mapping.launch.py"
+    if mode == "auto":
+        mode = "synced" if livox else "legacy"
+    if mode != "legacy" and not livox:
+        raise RuntimeError("synced/fixed require fastlio_launch:=.../mid360_mapping.launch.py")
+    return [SetLaunchConfiguration("prior_mode", mode)]
 
 
 def generate_launch_description():
@@ -197,10 +209,16 @@ def generate_launch_description():
             "而不是 verifier 直接采纳手动位姿。",
         ),
 
+        DeclareLaunchArgument(
+            "prior_mode", default_value="auto", choices=["auto", "synced", "fixed", "legacy"],
+            description="MID-360S 默认 synced（方案二）；fixed 仅初始化和人工重定位（方案三）。",
+        ),
+        OpaqueFunction(function=resolve_prior_mode),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(initial_only_launch),
             launch_arguments={
                 "session_dir": session_dir,
+                "prior_mode": LaunchConfiguration("prior_mode"),
                 "map": map_yaml,
                 "nav2_params_file": nav2_params_file,
                 "fastlio_config": fastlio_config,

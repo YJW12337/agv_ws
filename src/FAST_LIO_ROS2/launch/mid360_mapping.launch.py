@@ -9,6 +9,24 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
+def prior_parameters(context):
+    mode = LaunchConfiguration("prior_mode").perform(context)
+    if mode == "legacy":
+        return {}
+    # output_dir holds this run's diagnostics, not the source mapping session.
+    session = LaunchConfiguration("prior_session_dir").perform(context)
+    path = os.path.abspath(os.path.join(os.path.expanduser(session), "red_yellow_removed_map_z3.pcd"))
+    if not session or not os.path.isfile(path) or not os.path.getsize(path):
+        raise RuntimeError(f"Missing MID-360S prior for {mode}: {path}")
+    return {
+        "scan_to_map_enable": True,
+        "prior_map.mode": mode,
+        "prior_map.enable": True,
+        "prior_map.freeze_map_after_load": True,
+        "prior_map.pcd_path": path,
+    }
+
+
 def create_fastlio_node(context):
     output_dir = LaunchConfiguration("output_dir").perform(context).strip()
     if output_dir:
@@ -30,6 +48,7 @@ def create_fastlio_node(context):
             parameters=[
                 LaunchConfiguration("fastlio_config"),
                 {
+                    **prior_parameters(context),
                     "use_sim_time": LaunchConfiguration("use_sim_time"),
                     "diagnostics.internal_timing_log_path": os.path.join(
                         log_dir, "fastlio_internal_timing.csv"
@@ -116,6 +135,8 @@ def generate_launch_description():
     output_dir = LaunchConfiguration("output_dir")
 
     return LaunchDescription([
+        DeclareLaunchArgument("prior_mode", default_value="legacy", choices=["legacy", "synced", "fixed"]),
+        DeclareLaunchArgument("prior_session_dir", default_value=""),
         DeclareLaunchArgument(
             "fastlio_config",
             default_value=os.path.join(fast_lio_share, "config", "mid360_top_center.yaml"),

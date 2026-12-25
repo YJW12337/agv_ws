@@ -582,6 +582,40 @@ ros2 launch fastlio_nav2_localization nav2_bevplace_fastlio_odom_launch.py \
   session_dir:=mapping_sessions/<session_name>
 
 览沃雷达版本
+# MID-360S 顶装版。更新后在工作空间根目录重新编译两包，停止旧导航进程后重新启动。
+colcon build --packages-select fast_lio fastlio_nav2_localization
+source install/setup.bash
+# SESSION 换成实车使用的建图目录，先确认文件存在。底盘仍按上文单独启动。
+SESSION="$HOME/cleaner/mapping_sessions/2026-12-15_10-29-08"
+test -s "$SESSION/red_yellow_removed_map_z3.pcd"
+ros2 launch fastlio_nav2_localization mid360_prior_navigation.launch.py \
+  session_dir:="$SESSION" prior_mode:=synced
+
+# 一次只运行一份导航。停车并退出导航后，改上面最后一个参数再启动。
+# synced（改进版方案二，默认）按 bevplace_relocalization_livox.yaml 的行进/停靠开关触发。
+#   仓库默认两项开启，行进只修航向。实车若曾关掉，检查 enable_running_correction、
+#   running_correction_mode 和 enable_docking_correction。synced 本身不强制打开这些功能。
+# fixed（方案三）首定位后关闭行进和停靠自动纠偏，继续用先验地图匹配每帧雷达。
+#   两种模式都可停车后在 RViz 用 2D Pose Estimate 触发附近关键帧检索和 GICP 验证。
+#   这个入口启用了 manual_pose_search_enable。切换模式需重启，不能只动态改一个节点。
+#
+# FAST-LIO 等首个锚点到达且满足 anchor_delay_sec 后，在 map 系建一次冻结的先验树。
+# verifier 采纳的 map->odom 通过 /fastlio_nav2/prior_anchor 传递，下一帧按新变换查询。
+# 该值不含黄线偏置和对外 TF 的平滑，短时间内可能与 tf2_echo 有差异。
+# 两包须使用相同版本。纠偏超时或中止后，verifier 会拒绝到期或已收到取消通知的旧尝试。
+# 另一终端检查三个节点的模式应一致。看到 prior_anchor 只能说明 verifier 已采纳，
+# 还要在 laser_mapping 日志确认“先验匹配已启用”及点数，读取失败或点数不足会保留自建图。
+ros2 param get /laser_mapping prior_map.mode
+ros2 param get /bevplace_registration_verifier_node prior_mode
+ros2 param get /bevplace_relocalization_node prior_mode
+ros2 topic echo /fastlio_nav2/prior_anchor --qos-durability transient_local --once
+# 对比时用同一 session、起点、速度、路线，分别记录走廊中段和终点的实测横偏及锚点变化。
+# 离线数学和超时策略回归测试（工作空间根目录，需 Eigen3）
+# c++ -std=c++17 -I/usr/include/eigen3 tools/test_prior_modes.cpp -o /tmp/test_prior_modes && /tmp/test_prior_modes
+
+# 原长命令也可用。MID-360S 导航自动选择 synced，可追加 prior_mode:=fixed。
+# 如需复现原先一次性转到 odom 的行为可加 prior_mode:=legacy，此时地图路径取自 YAML。
+# RSAIRY 及直接启动 mid360_mapping.launch.py 的默认模式仍为 legacy。
 ros2 launch fastlio_nav2_localization nav2_bevplace_fastlio_odom_launch.py \
   session_dir:=mapping_sessions/2026-12-15_10-29-08 \
   robot_launch:=$HOME/cleaner/install/fastlio_robot_description/share/fastlio_robot_description/launch/mid360_robot_state_publisher_launch.py \
